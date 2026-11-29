@@ -79,6 +79,15 @@
       </nav>
     </section>
   </main>
+  <dialog id="stopDialog" aria-labelledby="stopQuestion">
+    <form method="dialog">
+      <p id="stopQuestion">この問題の出題を停止しますか？</p>
+      <div class="stop-actions">
+        <button value="cancel" autofocus>キャンセル</button>
+        <button value="stop">OK</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="jumpDialog" aria-labelledby="jumpTitle">
     <form id="jumpForm" method="dialog">
       <h2 id="jumpTitle">問題番号を指定</h2>

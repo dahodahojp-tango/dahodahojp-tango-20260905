@@ -195,8 +195,14 @@ function bindEvents() {
 
   $("stopButton").addEventListener("click", async () => {
     if (!currentCard || advancing) return;
-    if (!confirm("この問題の出題を停止しますか？\n問題は削除せず、CSVにも残します。")) return;
     advancing = true;
+    const dialog = $("stopDialog");
+    const accepted = await new Promise(resolve => {
+      dialog.returnValue = "cancel";
+      dialog.addEventListener("close", () => resolve(dialog.returnValue === "stop"), { once: true });
+      dialog.showModal();
+    });
+    if (!accepted) { advancing = false; return; }
     const card = currentCard;
     const previousFlag = card.important;
     try {

@@ -184,3 +184,7 @@ dialog p { line-height: 1.55; font-size: 14px; }
 /* 単語帳選択ボタンは初期化前も表示する */
 #bookButtons { display: grid; }
 #bookButtons > .book-button { display: flex; }
+
+#stopQuestion { margin: 0 0 16px; font-size: 18px; }
+.stop-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.stop-actions button { min-height: 44px; font-size: 16px; }
