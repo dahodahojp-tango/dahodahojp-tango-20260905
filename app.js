@@ -44,7 +44,7 @@ let advancing = false;
 const RESUME_PREFIX = "wordbookResume:v1:";
 function resumeKey(bookKey, mode) { return RESUME_PREFIX + bookKey + ":" + mode; }
 function saveResume() {
-  if (!currentBook || !currentCard || currentCard.deleted) return;
+  if (!currentBook || !currentCard || currentCard.deleted || importantFlag(currentCard) === 9) return;
   try { localStorage.setItem(resumeKey(currentBook.key, studyMode), String(currentCard.id)); }
   catch (error) { console.warn("問題位置を保存できませんでした", error); }
 }
@@ -171,6 +171,11 @@ function buildDialogButtons() {
   }
 }
 
+// 旧バージョンの true / false と新しい数値フラグの両方に対応。
+function importantFlag(card) {
+  return Number(card.important) === 9 ? 9 : Number(card.important) === 1 ? 1 : 0;
+}
+
 function bindEvents() {
   $("importButton").addEventListener("click", () => { if (appReady) $("importDialog").showModal(); else setHomeMessage("初期化が完了していません。"); });
   $("refreshButton").addEventListener("click", refreshAppFromServer);
@@ -181,11 +186,26 @@ function bindEvents() {
   });
 
   $("importantButton").addEventListener("click", async () => {
-    if (!currentCard) return;
-    currentCard.important = !currentCard.important;
+    if (!currentCard || advancing) return;
+    currentCard.important = importantFlag(currentCard) === 1 ? 0 : 1;
     await putCard(currentCard);
     updateImportantButton();
     updateImportantIndicator();
+  });
+
+  $("stopButton").addEventListener("click", async () => {
+    if (!currentCard || advancing) return;
+    if (!confirm("この問題の出題を停止しますか？\n問題は削除せず、CSVにも残します。")) return;
+    advancing = true;
+    const card = currentCard;
+    const previousFlag = card.important;
+    try {
+      card.important = 9;
+      try { await putCard(card); }
+      catch (error) { card.important = previousFlag; throw error; }
+      await nextCard();
+    } catch (error) { alert(`出題停止処理に失敗しました: ${error.message}`); }
+    finally { advancing = false; }
   });
 
   $("topButton").addEventListener("click", goHome);
@@ -351,7 +371,7 @@ async function startStudy(bookKey) {
 
   const active = await getActiveCards(bookKey);
   if (active.length === 0) {
-    setHomeMessage(`${currentBook.label}のデータがありません。「データ取込」から読み込んでください。`);
+    setHomeMessage(`${currentBook.label}に出題できる問題がありません（未取込・削除・出題停止）。`);
     return;
   }
 
@@ -381,8 +401,10 @@ async function nextCard() {
   if (cards.length === 0) {
     currentCard = null;
     $("jumpButton").disabled = true;
-    $("cardText").textContent = "問題がありません";
+    $("cardText").textContent = "出題できる問題がありません";
     $("progressText").textContent = "0 / 0";
+    updateImportantButton();
+    updateImportantIndicator();
     return;
   }
 
@@ -404,7 +426,7 @@ function displayNewCard(selectedCard, cards) {
   saveResume();
 }
 
-// 表示中の番号（削除済みを除くCSV昇順の位置）を指定する。
+// 表示中の番号（削除済み・出題停止を除くCSV昇順の位置）を指定する。
 let jumpCards = [];
 async function openJumpDialog() {
   if (!currentBook || !currentCard || advancing) return;
@@ -448,7 +470,7 @@ function chooseCard(cards) {
   const weights = cards.map(c => {
     let effectiveAccuracy = c.shownCount > 0 ? c.correctCount / c.shownCount : 0;
 
-    if (c.important) {
+    if (importantFlag(c) === 1) {
       effectiveAccuracy = 0;
     }
 
@@ -541,8 +563,8 @@ async function importCsv(bookKey) {
       if (row.length !== 5) throw new Error(`${i + 1}行目の列数が5ではありません。`);
       const [question, answer, shown, correct, important] = row.map(s => String(s).trim());
       if (!question && !answer) throw new Error(`${i + 1}行目の問題と答えが空欄です。`);
-      if (!/^(0|[1-9]\d*)$/.test(shown) || !/^(0|[1-9]\d*)$/.test(correct) || !['0','1'].includes(important)) {
-        throw new Error(`${i + 1}行目の学習履歴が不正です。回数は0以上の整数、重要は0か1です。`);
+      if (!/^(0|[1-9]\d*)$/.test(shown) || !/^(0|[1-9]\d*)$/.test(correct) || !['0','1','9'].includes(important)) {
+        throw new Error(`${i + 1}行目の学習履歴が不正です。回数は0以上の整数、重要フラグは0、1、9のいずれかです。`);
       }
       const shownCount = Number(shown), correctCount = Number(correct);
       if (!Number.isSafeInteger(shownCount) || !Number.isSafeInteger(correctCount) || correctCount > shownCount) {
@@ -551,7 +573,7 @@ async function importCsv(bookKey) {
       // 内部の管理キーは取込ごとに自動生成。CSVにIDは不要。
       const internalId = String(cards.length + 1);
       cards.push({ key: makeKey(bookKey, internalId), book: bookKey, id: internalId,
-        question, answer, shownCount, correctCount, important: important === '1', deleted: false });
+        question, answer, shownCount, correctCount, important: Number(important), deleted: false });
     }
     if (!cards.length) throw new Error('問題がありません。既存の単語帳は変更しませんでした。');
     const oldCards = await getCardsByBook(bookKey);
@@ -591,7 +613,7 @@ function updateImportantButton() {
   const button = $("importantButton");
   if (!button) return;
 
-  const active = Boolean(currentCard && currentCard.important);
+  const active = Boolean(currentCard && importantFlag(currentCard) === 1);
   button.classList.toggle("active", active);
   button.setAttribute("aria-pressed", active ? "true" : "false");
 }
@@ -600,7 +622,7 @@ function updateImportantIndicator() {
   const indicator = $("importantIndicator");
   if (!indicator) return;
 
-  const active = Boolean(currentCard && currentCard.important);
+  const active = Boolean(currentCard && importantFlag(currentCard) === 1);
   indicator.hidden = !active;
 }
 
@@ -683,7 +705,7 @@ function getCardsByBook(bookKey) {
 
 async function getActiveCards(bookKey) {
   const cards = await getCardsByBook(bookKey);
-  return cards.filter(c => !c.deleted);
+  return cards.filter(c => !c.deleted && importantFlag(c) !== 9);
 }
 
 async function refreshHomeCounts() {
@@ -746,7 +768,7 @@ async function exportCsv(bookKey) {
     if (!all.length) throw new Error('この端末にはデータがありません。先にデータ取込をしてください。');
     const active = sortByCsvOrder(all.filter(card => !card.deleted));
     const deleted = all.length - active.length;
-    const lines = ['問題,答え,出題回数,正解回数,重要フラグ', ...active.map(card => [card.question,card.answer,card.shownCount || 0,card.correctCount || 0,card.important ? 1 : 0].map(csvCell).join(','))];
+    const lines = ['問題,答え,出題回数,正解回数,重要フラグ', ...active.map(card => [card.question,card.answer,card.shownCount || 0,card.correctCount || 0,importantFlag(card)].map(csvCell).join(','))];
     // BOM付きUTF-8で、日本語や複数行の答えをExcelに読み込みやすくする
     const blob = new Blob(['\uFEFF', lines.join('\r\n') + '\r\n'], { type:'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -757,7 +779,7 @@ async function exportCsv(bookKey) {
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
-    status.textContent = `${book.label}: ${active.length}件を書き出しました（削除済み${deleted}件を除外）。`;
+    status.textContent = `${book.label}: ${active.length}件を書き出しました（出題停止${active.filter(card => importantFlag(card) === 9).length}件を含む、削除済み${deleted}件を除外）。`;
   } catch (error) {
     console.error(error);
     status.textContent = `書出しエラー: ${error.message}`;

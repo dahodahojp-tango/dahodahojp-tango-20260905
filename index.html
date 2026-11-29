@@ -17,7 +17,7 @@
   </script>
   <style>
     #studyScreen.active { grid-template-rows: 25px minmax(0, 1fr) 63px !important; }
-    #studyScreen .action-bar { grid-template-columns: repeat(5, minmax(0, 1fr)); height: 63px !important; min-height: 63px !important; }
+    #studyScreen .action-bar { grid-template-columns: repeat(6, minmax(0, 1fr)); height: 63px !important; min-height: 63px !important; }
     #studyScreen .action-bar > .icon-button { height: 63px !important; min-height: 63px !important; }
     @media (max-width: 420px) {
       #studyScreen.active { grid-template-rows: 25px minmax(0, 1fr) 60px !important; }
@@ -72,6 +72,7 @@
       <nav class="action-bar">
         <button id="topButton" class="icon-button" aria-label="ホームに戻る"><span class="icon home-icon">🔝</span></button>
         <button id="deleteButton" class="icon-button" aria-label="この問題を削除"><span class="icon">🗑️</span></button>
+        <button id="stopButton" class="icon-button" aria-label="出題停止" title="出題停止"><span class="icon">⛔</span></button>
         <button id="importantButton" class="icon-button important" aria-label="重要問題"><span class="icon">⚛️</span></button>
         <button id="wrongButton" class="icon-button wrong" aria-label="不正解"><span class="icon">❎</span></button>
         <button id="correctButton" class="icon-button correct" aria-label="正解"><span class="icon">✅</span></button>
@@ -113,7 +114,7 @@
   <dialog id="csvExportDialog">
     <div>
       <h2>CSVダウンロード</h2>
-      <p>このスマホに取り込んだ問題から、削除済みの問題をまとめて除いてCSVを保存します。GitHubへのアップロードは後で手動で行ってください。</p>
+      <p>このスマホに取り込んだ問題から、削除済みの問題を除いてCSVを保存します。出題停止の問題（重要フラグ9）は残します。GitHubへのアップロードは後で手動で行ってください。</p>
       <div id="csvExportChoices" class="dialog-buttons"></div>
       <p id="csvExportMessage" role="status" aria-live="polite"></p>
       <button type="button" class="secondary" onclick="document.getElementById('csvExportDialog').close()">閉じる</button>
