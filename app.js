@@ -36,6 +36,8 @@ let touchStartX = null;
 let touchStartY = null;
 let touchStartTime = 0;
 let ignoreNextCardClick = false;
+let touchMoved = false;
+let touchIdentifier = null;
 let questionRate = DEFAULT_QUESTION_RATE;
 const MODE_STORAGE_KEY = "wordbookStudyMode";
 let studyMode = "random";
@@ -267,61 +269,75 @@ function bindEvents() {
   $("fontUpButton").addEventListener("click", () => changeFont(2));
   $("fontDownButton").addEventListener("click", () => changeFont(-2));
 
-  // 短いタップは裏返す。長押しは標準の文字選択／コピーに渡す。
-  // iPhoneで選択メニューを出すため、長押し時のpreventDefaultは禁止。
+  // タップだけで表裏を切り替え、横スワイプで問題番号を移動する。
+  // 縦スクロールと長押しによる文字選択はブラウザに任せる。
   const card = $("card");
-  card.addEventListener("click", () => {
-    if (ignoreNextCardClick) {
-      ignoreNextCardClick = false;
-      return;
-    }
+  const hasSelection = () => {
     const selection = window.getSelection();
-    if (selection && !selection.isCollapsed && selection.toString().length > 0) return;
-    if (touchStartTime && Date.now() - touchStartTime >= 450) return;
+    return Boolean(selection && !selection.isCollapsed && selection.toString());
+  };
+  card.addEventListener("click", (event) => {
+    if (ignoreNextCardClick) return;
+    if (hasSelection()) return;
     toggleSide();
   });
-
   card.addEventListener("keydown", (event) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       toggleSide();
     }
   });
-
-  card.addEventListener("touchstart", (event) => {
-    if (event.touches.length !== 1) return;
+  // マウス操作はタッチ操作の抑止状態を引き継がない。
+  card.addEventListener("pointerdown", event => {
+    if (event.pointerType === "mouse") ignoreNextCardClick = false;
+  });
+  card.addEventListener("touchstart", event => {
+    ignoreNextCardClick = true;
+    touchMoved = false;
+    if (event.touches.length !== 1) {
+      touchStartX = null;
+      touchIdentifier = null;
+      return;
+    }
     const touch = event.touches[0];
+    touchIdentifier = touch.identifier;
     touchStartX = touch.clientX;
     touchStartY = touch.clientY;
     touchStartTime = Date.now();
-    ignoreNextCardClick = false;
   }, { passive: true });
-
-  card.addEventListener("touchend", (event) => {
-    if (touchStartX === null || !event.changedTouches.length) return;
-    const touch = event.changedTouches[0];
+  card.addEventListener("touchmove", event => {
+    if (touchStartX === null) return;
+    const touch = Array.from(event.touches).find(t => t.identifier === touchIdentifier);
+    if (!touch || event.touches.length !== 1) {
+      touchStartX = null;
+      return;
+    }
+    if (Math.abs(touch.clientX - touchStartX) > 10 || Math.abs(touch.clientY - touchStartY) > 10) touchMoved = true;
+  }, { passive: true });
+  card.addEventListener("touchend", event => {
+    if (touchStartX === null) return;
+    const touch = Array.from(event.changedTouches).find(t => t.identifier === touchIdentifier);
+    if (!touch) return;
     const dx = touch.clientX - touchStartX;
     const dy = touch.clientY - touchStartY;
     const duration = Date.now() - touchStartTime;
-    const selection = window.getSelection();
-    const isSelecting = Boolean(selection && !selection.isCollapsed && selection.toString());
-
-    if (duration >= 450 || isSelecting) {
-      // 長押しはコピー操作。タップ扱いで答えが切り替わらないようにする。
-      ignoreNextCardClick = true;
-    } else if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.3) {
-      // すばやい横スワイプは従来どおり問題・答えを切り替える。
-      ignoreNextCardClick = true;
-      event.preventDefault();
-      toggleSide();
-    }
     touchStartX = null;
     touchStartY = null;
+    touchIdentifier = null;
+    if (hasSelection() || duration >= 450 || event.touches.length) return;
+    if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+      if (event.cancelable) event.preventDefault();
+      void swipeToAdjacentCard(dx > 0 ? 1 : -1);
+    } else if (!touchMoved && Math.abs(dx) <= 10 && Math.abs(dy) <= 10) {
+      // タップはtouchendで一度だけ処理し、後続のclickは無視する。
+      if (event.cancelable) event.preventDefault();
+      toggleSide();
+    }
   }, { passive: false });
-
   card.addEventListener("touchcancel", () => {
     touchStartX = null;
     touchStartY = null;
+    touchIdentifier = null;
     ignoreNextCardClick = true;
   }, { passive: true });
 
@@ -418,6 +434,21 @@ async function nextCard() {
     ? chooseCard(cards)
     : chooseSequentialCard(cards, studyMode, lastSequentialId);
   displayNewCard(currentCard, cards);
+}
+
+// 表示されている問題番号の前後へ移動する。採点・出題回数は変更しない。
+async function swipeToAdjacentCard(direction) {
+  if (!currentBook || !currentCard || advancing) return;
+  advancing = true;
+  try {
+    const cards = sortByCsvOrder(await getActiveCards(currentBook.key));
+    const index = cards.findIndex(c => c.key === currentCard.key);
+    const target = index + direction;
+    if (index < 0 || target < 0 || target >= cards.length) return;
+    displayNewCard(cards[target], cards);
+  } catch (error) {
+    alert(`問題の移動に失敗しました: ${error.message}`);
+  } finally { advancing = false; }
 }
 
 function displayNewCard(selectedCard, cards) {
