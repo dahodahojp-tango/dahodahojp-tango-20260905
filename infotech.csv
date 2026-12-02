@@ -1,4 +1,2801 @@
 ﻿問題,答え,出題回数,正解回数,重要フラグ
+"【問題】
+001. /*
+002.   iPhone用単語帳
+003. 
+004.   GitHubに置くCSV:
+005.   english.csv
+
+006.   infotech.csv
+007.   other.csv
+008. 
+009.   各CSVの1行目:
+010.   問題,答え,出題回数,正解回数,重要フラグ
+
+011. */
+012. 
+013. const BOOKS = [
+014.   { key: ""english"", label: ""英語"", csv: ""english.csv"" },
+015.   { key: ""infotech"", label: ""情報"", csv: ""infotech.csv"" },
+
+016.   { key: ""guide"", label: ""その他"", csv: ""other.csv"" }
+017. ];
+018. 
+019. const DB_NAME = ""WordbookDB"";
+020. const DB_VERSION = 1;
+
+021. const STORE_NAME = ""cards"";
+022. const RATE_STORAGE_KEY = ""wordbookQuestionRate"";
+023. const DEFAULT_QUESTION_RATE = 5;
+024. const FONT_SIZE_STORAGE_KEY = ""wordbookFontSize"";
+025. 
+
+026. let db;
+027. let appReady = false;
+028. let currentBook = null;
+029. let currentCard = null;
+030. let showingAnswer = false;
+
+031. // 同じ問題の表・裏それぞれのスクロール位置を保持する。
+032. let questionScrollTop = 0;
+033. let answerScrollTop = 0;
+034. let fontSize = 34;
+035. let touchStartX = null;
+
+036. let touchStartY = null;
+037. let touchStartTime = 0;
+038. let ignoreNextCardClick = false;
+039. let touchMoved = false;
+040. let touchIdentifier = null;
+
+041. let questionRate = DEFAULT_QUESTION_RATE;
+042. const MODE_STORAGE_KEY = ""wordbookStudyMode"";
+043. let studyMode = ""random"";
+044. let lastSequentialId = null;
+045. let advancing = false;
+
+046. const RESUME_PREFIX = ""wordbookResume:v1:"";
+047. function resumeKey(bookKey, mode) { return RESUME_PREFIX + bookKey + "":"" + mode; }
+048. function saveResume() {
+049.   if (!currentBook || !currentCard || currentCard.deleted || importantFlag(currentCard) === 9) return;
+050.   try { localStorage.setItem(resumeKey(currentBook.key, studyMode), String(currentCard.id)); }
+
+051.   catch (error) { console.warn(""問題位置を保存できませんでした"", error); }
+052. }
+053. function restoreResume(bookKey, cards) {
+054.   try {
+055.     const id = localStorage.getItem(resumeKey(bookKey, studyMode));
+
+056.     if (id === null) return null;
+057.     return cards.find(c => String(c.id) === id) || (studyMode === ""random"" ? null : chooseSequentialCard(cards, studyMode, Number(id)));
+058.   } catch (error) { return null; }
+059. }
+060. function clearResume(bookKey) {
+
+061.   try { for (const mode of [""forward"", ""reverse"", ""random""]) localStorage.removeItem(resumeKey(bookKey, mode)); }
+062.   catch (error) { console.warn(error); }
+063. }
+064. 
+065. function updateModeButtons() {
+
+066.   document.querySelectorAll("".mode-buttons button"").forEach(button => {
+067.     button.setAttribute(""aria-pressed"", String(button.dataset.mode === studyMode));
+068.   });
+069.   $(""questionRateSelect"").disabled = studyMode !== ""random"";
+070.   $(""jumpButton"").disabled = !currentCard;
+
+071. }
+072. 
+073. function setupStudyModes() {
+074.   const saved = localStorage.getItem(MODE_STORAGE_KEY);
+075.   if ([""forward"", ""reverse"", ""random""].includes(saved)) studyMode = saved;
+
+076.   document.querySelectorAll("".mode-buttons button"").forEach(button => {
+077.     button.addEventListener(""click"", () => {
+078.       studyMode = button.dataset.mode;
+079.       localStorage.setItem(MODE_STORAGE_KEY, studyMode);
+080.       updateModeButtons();
+
+081.     });
+082.   });
+083.   updateModeButtons();
+084. }
+085. 
+
+086. function sortByCsvOrder(cards) {
+087.   return [...cards].sort((a, b) => Number(a.id) - Number(b.id));
+088. }
+089. 
+090. function chooseSequentialCard(cards, mode, previousId) {
+
+091.   const ordered = sortByCsvOrder(cards);
+092.   if (mode === ""reverse"") ordered.reverse();
+093.   if (previousId === null) return ordered[0];
+094.   return ordered.find(c => mode === ""reverse""
+095.     ? Number(c.id) < previousId : Number(c.id) > previousId) || ordered[0];
+
+096. }
+097. 
+098. const $ = (id) => document.getElementById(id);
+099. 
+100. async function initializeApp() {
+
+101.   try {
+102.     buildHomeButtons();
+103.     buildDialogButtons();
+104.     bindEvents();
+105.     setupCsvExport();
+
+106.     loadFontSize();
+107.     loadQuestionRate();
+108.     setupStudyModes();
+109.     db = await openDB();
+110.     await refreshHomeCounts();
+
+111.     appReady = true;
+112.     setHomeMessage("""");
+113.   } catch (error) {
+114.     console.error(error);
+115.     setHomeMessage(`初期化できませんでした: ${error.message || error}。「画面更新」を押してください。`);
+
+116.   }
+117. }
+118. 
+119. // JavaScriptを動的にロードしても必ず初期化する。
+120. if (document.readyState === 'loading') {
+
+121.   document.addEventListener('DOMContentLoaded', initializeApp, { once: true });
+122. } else {
+123.   initializeApp();
+124. }
+125. 
+
+126. function openDB() {
+127.   return new Promise((resolve, reject) => {
+128.     const req = indexedDB.open(DB_NAME, DB_VERSION);
+129. 
+130.     req.onupgradeneeded = (event) => {
+
+131.       const database = event.target.result;
+132.       if (!database.objectStoreNames.contains(STORE_NAME)) {
+133.         const store = database.createObjectStore(STORE_NAME, { keyPath: ""key"" });
+134.         store.createIndex(""book"", ""book"", { unique: false });
+135.       }
+
+136.     };
+137. 
+138.     req.onsuccess = () => resolve(req.result);
+139.     req.onerror = () => reject(req.error);
+140.   });
+
+141. }
+142. 
+143. function makeKey(book, id) {
+144.   return `${book}:${String(id).trim()}`;
+145. }
+
+146. 
+147. function buildHomeButtons() {
+148.   for (const book of BOOKS) {
+149.     const btn = document.querySelector(`#bookButtons button[data-book=""${book.key}""]`);
+150.     if (!btn) throw new Error(`${book.label}ボタンが見つかりません`);
+
+151.     btn.addEventListener(""click"", async () => {
+152.       if (!appReady) { setHomeMessage(""初期化が完了していません。画面更新をお試しください。""); return; }
+153.       try { await startStudy(book.key); }
+154.       catch (error) { setHomeMessage(`問題を開けませんでした: ${error.message}`); }
+155.     });
+
+156.   }
+157. }
+158. 
+159. function buildDialogButtons() {
+160.   $(""importChoices"").innerHTML = """";
+
+161. 
+162.   for (const book of BOOKS) {
+163.     const importBtn = document.createElement(""button"");
+164.     importBtn.type = ""button"";
+165.     importBtn.textContent = `${book.label}を取り込む`;
+
+166.     importBtn.addEventListener(""click"", async () => {
+167.       $(""importDialog"").close();
+168.       await importCsv(book.key);
+169.     });
+170.     $(""importChoices"").appendChild(importBtn);
+
+171. 
+172. 
+173.   }
+174. }
+175. 
+
+176. // 旧バージョンの true / false と新しい数値フラグの両方に対応。
+177. function importantFlag(card) {
+178.   return Number(card.important) === 9 ? 9 : Number(card.important) === 1 ? 1 : 0;
+179. }
+180. 
+
+181. function bindEvents() {
+182.   $(""importButton"").addEventListener(""click"", () => { if (appReady) $(""importDialog"").showModal(); else setHomeMessage(""初期化が完了していません。""); });
+183.   $(""refreshButton"").addEventListener(""click"", refreshAppFromServer);
+184. 
+185.   $(""questionRateSelect"").addEventListener(""change"", (e) => {
+
+186.     questionRate = Math.max(1, Math.min(10, Number(e.target.value) || DEFAULT_QUESTION_RATE));
+187.     localStorage.setItem(RATE_STORAGE_KEY, String(questionRate));
+188.   });
+189. 
+190.   $(""importantButton"").addEventListener(""click"", async () => {
+
+191.     if (!currentCard || advancing) return;
+192.     currentCard.important = importantFlag(currentCard) === 1 ? 0 : 1;
+193.     await putCard(currentCard);
+194.     updateImportantButton();
+195.     updateImportantIndicator();
+
+196.   });
+197. 
+198.   $(""stopButton"").addEventListener(""click"", async () => {
+199.     if (!currentCard || advancing) return;
+200.     advancing = true;
+
+201.     const dialog = $(""stopDialog"");
+202.     const accepted = await new Promise(resolve => {
+203.       dialog.returnValue = ""cancel"";
+204.       dialog.addEventListener(""close"", () => resolve(dialog.returnValue === ""stop""), { once: true });
+205.       dialog.showModal();
+
+206.     });
+207.     if (!accepted) { advancing = false; return; }
+208.     const card = currentCard;
+209.     const previousFlag = card.important;
+210.     try {
+
+211.       card.important = 9;
+212.       try { await putCard(card); }
+213.       catch (error) { card.important = previousFlag; throw error; }
+214.       await nextCard();
+215.     } catch (error) { alert(`出題停止処理に失敗しました: ${error.message}`); }
+
+216.     finally { advancing = false; }
+217.   });
+218. 
+219.   $(""topButton"").addEventListener(""click"", goHome);
+220. 
+
+221.   $(""correctButton"").addEventListener(""click"", async () => {
+222.     if (!currentCard || advancing) return;
+223.     advancing = true;
+224.     try {
+225.       currentCard.shownCount += 1;
+
+226.       currentCard.correctCount += 1;
+227.       await putCard(currentCard);
+228.       await nextCard();
+229.     } finally { advancing = false; }
+230.   });
+
+231. 
+232.   $(""wrongButton"").addEventListener(""click"", async () => {
+233.     if (!currentCard || advancing) return;
+234.     advancing = true;
+235.     try {
+
+236.       currentCard.shownCount += 1;
+237.       await putCard(currentCard);
+238.       await nextCard();
+239.     } finally { advancing = false; }
+240.   });
+
+241. 
+242.   $(""deleteButton"").addEventListener(""click"", async () => {
+243.     if (!currentCard || advancing) return;
+244.     if (!confirm(""この問題を削除しますか？\n再取込しても復活しません。"")) return;
+245. 
+
+246.     advancing = true;
+247.     try {
+248.       currentCard.deleted = true;
+249.       await putCard(currentCard);
+250.       await nextCard();
+
+251.     } finally { advancing = false; }
+252.   });
+253. 
+254.   $(""jumpButton"").addEventListener(""click"", openJumpDialog);
+255.   $(""jumpForm"").addEventListener(""submit"", jumpToNumber);
+
+256.   $(""jumpKeypad"").addEventListener(""click"", event => {
+257.     const button = event.target.closest(""button[data-key]"");
+258.     if (!button) return;
+259.     const input = $(""jumpNumber"");
+260.     const key = button.dataset.key;
+
+261.     if (key === ""clear"") input.value = """";
+262.     else if (key === ""back"") input.value = input.value.slice(0, -1);
+263.     else if (/^[0-9]$/.test(key) && input.value.length < String(jumpCards.length).length) {
+264.       input.value = (input.value + key).replace(/^0+(?=\d)/, """");
+265.     }
+
+266.     $(""jumpError"").textContent = """";
+267.   });
+268.   $(""jumpCancel"").addEventListener(""click"", () => $(""jumpDialog"").close());
+269.   $(""fontUpButton"").addEventListener(""click"", () => changeFont(2));
+270.   $(""fontDownButton"").addEventListener(""click"", () => changeFont(-2));
+
+271. 
+272.   // タップだけで表裏を切り替え、横スワイプで問題番号を移動する。
+273.   // 縦スクロールと長押しによる文字選択はブラウザに任せる。
+274.   const card = $(""card"");
+275.   const hasSelection = () => {
+
+276.     const selection = window.getSelection();
+277.     return Boolean(selection && !selection.isCollapsed && selection.toString());
+278.   };
+279.   card.addEventListener(""click"", (event) => {
+280.     if (ignoreNextCardClick) return;
+
+281.     if (hasSelection()) return;
+282.     toggleSide();
+283.   });
+284.   card.addEventListener(""keydown"", (event) => {
+285.     if (event.key === ""Enter"" || event.key === "" "") {
+
+286.       event.preventDefault();
+287.       toggleSide();
+288.     }
+289.   });
+290.   // マウス操作はタッチ操作の抑止状態を引き継がない。
+
+291.   card.addEventListener(""pointerdown"", event => {
+292.     if (event.pointerType === ""mouse"") ignoreNextCardClick = false;
+293.   });
+294.   card.addEventListener(""touchstart"", event => {
+295.     ignoreNextCardClick = true;
+
+296.     touchMoved = false;
+297.     if (event.touches.length !== 1) {
+298.       touchStartX = null;
+299.       touchIdentifier = null;
+300.       return;
+
+301.     }
+302.     const touch = event.touches[0];
+303.     touchIdentifier = touch.identifier;
+304.     touchStartX = touch.clientX;
+305.     touchStartY = touch.clientY;
+
+306.     touchStartTime = Date.now();
+307.   }, { passive: true });
+308.   card.addEventListener(""touchmove"", event => {
+309.     if (touchStartX === null) return;
+310.     const touch = Array.from(event.touches).find(t => t.identifier === touchIdentifier);
+
+311.     if (!touch || event.touches.length !== 1) {
+312.       touchStartX = null;
+313.       return;
+314.     }
+315.     if (Math.abs(touch.clientX - touchStartX) > 10 || Math.abs(touch.clientY - touchStartY) > 10) touchMoved = true;
+
+316.   }, { passive: true });
+317.   card.addEventListener(""touchend"", event => {
+318.     if (touchStartX === null) return;
+319.     const touch = Array.from(event.changedTouches).find(t => t.identifier === touchIdentifier);
+320.     if (!touch) return;
+
+321.     const dx = touch.clientX - touchStartX;
+322.     const dy = touch.clientY - touchStartY;
+323.     const duration = Date.now() - touchStartTime;
+324.     touchStartX = null;
+325.     touchStartY = null;
+
+326.     touchIdentifier = null;
+327.     if (hasSelection() || duration >= 450 || event.touches.length) return;
+328.     if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+329.       if (event.cancelable) event.preventDefault();
+330.       void swipeToAdjacentCard(dx > 0 ? 1 : -1);
+
+331.     } else if (!touchMoved && Math.abs(dx) <= 10 && Math.abs(dy) <= 10) {
+332.       // タップはtouchendで一度だけ処理し、後続のclickは無視する。
+333.       if (event.cancelable) event.preventDefault();
+334.       toggleSide();
+335.     }
+
+336.   }, { passive: false });
+337.   card.addEventListener(""touchcancel"", () => {
+338.     touchStartX = null;
+339.     touchStartY = null;
+340.     touchIdentifier = null;
+
+341.     ignoreNextCardClick = true;
+342.   }, { passive: true });
+343. 
+344. }
+345. 
+
+346. 
+347. // GitHub PagesからHTMLを再取得し、古いService Worker/CacheStorageを整理する。
+348. // IndexedDBとlocalStorage（単語・学習履歴・設定）は一切消さない。
+349. async function refreshAppFromServer() {
+350.   const button = $(""refreshButton"");
+
+351.   button.disabled = true;
+352.   setHomeMessage(""最新の画面を確認しています…"");
+353.   try {
+354.     const url = new URL(window.location.href);
+355.     url.searchParams.set(""refresh"", String(Date.now()));
+
+356.     // ネット未接続や404のまま画面を更新してしまわないよう先に確認。
+357.     const response = await fetch(url.toString(), { cache: ""no-store"" });
+358.     if (!response.ok) throw new Error(`画面取得失敗（HTTP ${response.status}）`);
+359.     const html = await response.text();
+360.     if (!html.includes('id=""homeScreen""') || !html.includes('app.js')) {
+
+361.       throw new Error('取得したページが単語帳ではありません');
+362.     }
+363. 
+364.     if (""serviceWorker"" in navigator) {
+365.       const registrations = await navigator.serviceWorker.getRegistrations();
+
+366.       for (const registration of registrations) {
+367.         // この単語帳のディレクトリが管理対象の登録のみ解除する。
+368.         if (new URL(registration.scope).pathname === new URL('./', location.href).pathname) {
+369.           await registration.unregister();
+370.         }
+
+371.       }
+372.     }
+373.     if (""caches"" in window) {
+374.       const names = await caches.keys();
+375.       // 他のWebアプリのキャッシュには触れない。
+
+376.       for (const name of names) {
+377.         if (/wordbook|tango/i.test(name)) await caches.delete(name);
+378.       }
+379.     }
+380.     setHomeMessage(""最新版を読み込みます…"");
+
+381.     window.location.replace(url.toString());
+382.   } catch (error) {
+383.     console.error(error);
+384.     setHomeMessage(`更新できませんでした: ${error.message}。通信状態を確認してください。`);
+385.     button.disabled = false;
+
+386.   }
+387. }
+388. 
+389. async function startStudy(bookKey) {
+390.   lastSequentialId = null;
+
+391.   currentBook = BOOKS.find(b => b.key === bookKey);
+392.   if (!currentBook) return;
+393. 
+394.   const active = await getActiveCards(bookKey);
+395.   if (active.length === 0) {
+
+396.     setHomeMessage(`${currentBook.label}に出題できる問題がありません（未取込・削除・出題停止）。`);
+397.     return;
+398.   }
+399. 
+400.   $(""homeScreen"").classList.remove(""active"");
+
+401.   $(""studyScreen"").classList.add(""active"");
+402.   const restored = restoreResume(bookKey, active);
+403.   if (restored) displayNewCard(restored, active);
+404.   else await nextCard();
+405. }
+
+406. 
+407. function goHome() {
+408.   if (advancing) return;
+409.   saveResume();
+410.   currentBook = null;
+
+411.   currentCard = null;
+412.   $(""jumpButton"").disabled = true;
+413.   showingAnswer = false;
+414.   $(""studyScreen"").classList.remove(""active"");
+415.   $(""homeScreen"").classList.add(""active"");
+
+416.   refreshHomeCounts();
+417. }
+418. 
+419. async function nextCard() {
+420.   if (!currentBook) return;
+
+421. 
+422.   const cards = await getActiveCards(currentBook.key);
+423.   if (cards.length === 0) {
+424.     currentCard = null;
+425.     $(""jumpButton"").disabled = true;
+
+426.     $(""cardText"").textContent = ""出題できる問題がありません"";
+427.     $(""progressText"").textContent = ""0 / 0"";
+428.     updateImportantButton();
+429.     updateImportantIndicator();
+430.     return;
+
+431.   }
+432. 
+433.   currentCard = studyMode === ""random""
+434.     ? chooseCard(cards)
+435.     : chooseSequentialCard(cards, studyMode, lastSequentialId);
+
+436.   displayNewCard(currentCard, cards);
+437. }
+438. 
+439. // 表示されている問題番号の前後へ移動する。採点・出題回数は変更しない。
+440. async function swipeToAdjacentCard(direction) {
+
+441.   if (!currentBook || !currentCard || advancing) return;
+442.   advancing = true;
+443.   try {
+444.     const cards = sortByCsvOrder(await getActiveCards(currentBook.key));
+445.     const index = cards.findIndex(c => c.key === currentCard.key);
+
+446.     const target = index + direction;
+447.     if (index < 0 || target < 0 || target >= cards.length) return;
+448.     displayNewCard(cards[target], cards);
+449.   } catch (error) {
+450.     alert(`問題の移動に失敗しました: ${error.message}`);
+
+451.   } finally { advancing = false; }
+452. }
+453. 
+454. function displayNewCard(selectedCard, cards) {
+455.   currentCard = selectedCard;
+
+456.   if (studyMode !== ""random"") lastSequentialId = Number(currentCard.id);
+457.   $(""jumpButton"").disabled = false;
+458.   showingAnswer = false;
+459.   questionScrollTop = 0;
+460.   answerScrollTop = 0;
+
+461.   renderCard(cards);
+462.   $(""card"").scrollTop = 0;
+463.   saveResume();
+464. }
+465. 
+
+466. // 表示中の番号（削除済み・出題停止を除くCSV昇順の位置）を指定する。
+467. let jumpCards = [];
+468. async function openJumpDialog() {
+469.   if (!currentBook || !currentCard || advancing) return;
+470.   advancing = true;
+
+471.   try {
+472.     jumpCards = sortByCsvOrder(await getActiveCards(currentBook.key));
+473.     if (!jumpCards.length) return;
+474.     const input = $(""jumpNumber"");
+475.     input.value = """";
+
+476.     $(""jumpRange"").textContent = `問題番号（1～${jumpCards.length}）`;
+477.     $(""jumpError"").textContent = """";
+478.     $(""jumpDialog"").showModal();
+479.     $(""jumpKeypad"").querySelector(""button"").focus();
+480.   } catch (error) {
+
+481.     alert(`問題番号を取得できませんでした: ${error.message}`);
+482.   } finally { advancing = false; }
+483. }
+484. 
+485. async function jumpToNumber(event) {
+
+486.   event.preventDefault();
+487.   if (!currentBook || advancing) return;
+488.   const number = Number($(""jumpNumber"").value);
+489.   advancing = true;
+490.   try {
+
+491.     const cards = sortByCsvOrder(await getActiveCards(currentBook.key));
+492.     if (!Number.isSafeInteger(number) || number < 1 || number > cards.length) {
+493.       $(""jumpError"").textContent = `1～${cards.length}の整数を入力してください。`;
+494.       return;
+495.     }
+
+496.     displayNewCard(cards[number - 1], cards);
+497.     $(""jumpDialog"").close();
+498.   } catch (error) {
+499.     $(""jumpError"").textContent = `移動できませんでした: ${error.message}`;
+500.   } finally { advancing = false; }
+
+501. }
+502. 
+503. /* 出題回数による最低優先枠は設けず、正解率と重要フラグで重み付けする。 */
+504. function chooseCard(cards) {
+505.   // 出題率Nとは、正解率0%の問題を正解率100%の問題のN倍出しやすくする設定。
+
+506.   // 重要問題だけ正解率0%相当の重みとする。
+507.   const weights = cards.map(c => {
+508.     let effectiveAccuracy = c.shownCount > 0 ? c.correctCount / c.shownCount : 0;
+509. 
+510.     if (importantFlag(c) === 1) {
+
+511.       effectiveAccuracy = 0;
+512.     }
+513. 
+514.     // 正解率0% -> questionRate、正解率100% -> 1。途中は直線的に補間。
+515.     return 1 + (questionRate - 1) * (1 - effectiveAccuracy);
+
+516.   });
+517. 
+518.   const total = weights.reduce((a, b) => a + b, 0);
+519.   let r = Math.random() * total;
+520. 
+
+521.   for (let i = 0; i < cards.length; i++) {
+522.     r -= weights[i];
+523.     if (r <= 0) return cards[i];
+524.   }
+525.   return cards[cards.length - 1];
+
+526. }
+527. 
+528. function randomOne(arr) {
+529.   return arr[Math.floor(Math.random() * arr.length)];
+530. }
+
+531. 
+532. function renderCard(cards) {
+533.   if (!currentCard) return;
+534. 
+535.   $(""cardText"").textContent = showingAnswer ? currentCard.answer : currentCard.question;
+
+536. 
+537.   const accuracy = currentCard.shownCount
+538.     ? Math.round((currentCard.correctCount / currentCard.shownCount) * 100)
+539.     : 0;
+540. 
+
+541.   const total = cards.length;
+542.   const position = sortByCsvOrder(cards).findIndex(c => c.key === currentCard.key) + 1;
+543.   $(""progressText"").textContent =
+544.     `${position} / ${total}　出題 ${currentCard.shownCount}回　正解率 ${accuracy}%`;
+545. 
+
+546.   updateImportantButton();
+547.   updateImportantIndicator();
+548. }
+549. 
+550. function toggleSide() {
+
+551.   if (!currentCard || advancing) return;
+552.   const card = $(""card"");
+553.   // 本文を書き換える前に、現在の面の読みかけ位置を保存する。
+554.   if (showingAnswer) answerScrollTop = Math.max(0, card.scrollTop);
+555.   else questionScrollTop = Math.max(0, card.scrollTop);
+
+556. 
+557.   showingAnswer = !showingAnswer;
+558.   // 非同期DB読込みを挟まず、本文とスクロール位置を同時に切り替える。
+559.   $(""cardText"").textContent = showingAnswer ? currentCard.answer : currentCard.question;
+560.   const target = showingAnswer ? answerScrollTop : questionScrollTop;
+
+561.   // 新しい本文の高さを確定してから位置を復元する。
+562.   const maxScroll = Math.max(0, card.scrollHeight - card.clientHeight);
+563.   card.scrollTop = Math.min(target, maxScroll);
+564. }
+565. 
+
+566. function loadFontSize() {
+567.   const saved = Number(localStorage.getItem(FONT_SIZE_STORAGE_KEY));
+568.   if (Number.isFinite(saved) && saved >= 20 && saved <= 60) {
+569.     fontSize = saved;
+570.   }
+
+571.   document.documentElement.style.setProperty(""--font-size"", `${fontSize}px`);
+572. }
+573. 
+574. function changeFont(delta) {
+575.   fontSize = Math.max(20, Math.min(60, fontSize + delta));
+
+576.   document.documentElement.style.setProperty(""--font-size"", `${fontSize}px`);
+577.   localStorage.setItem(FONT_SIZE_STORAGE_KEY, String(fontSize));
+578. }
+579. 
+580. async function importCsv(bookKey) {
+
+581.   const book = BOOKS.find(b => b.key === bookKey);
+582.   if (!book) return;
+583.   try {
+584.     setHomeMessage(`${book.label}のCSVを読み込んでいます…`);
+585.     let response = await fetch(`${book.csv}?v=${Date.now()}`, { cache: ""no-store"" });
+
+586.     // 従来のguide.csvだけが存在する場合は互換性のため読み込めるようにする。
+587.     if (!response.ok && book.key === ""guide"") {
+588.       response = await fetch(`guide.csv?v=${Date.now()}`, { cache: ""no-store"" });
+589.     }
+590.     if (!response.ok) throw new Error(`CSV取得失敗: ${response.status}（${book.csv}を確認してください）`);
+
+591.     const rows = parseCsv(await response.text());
+592.     // 不正なCSVで既存データを失わないよう、読み込み・検証を全て終えてから一括更新する。
+593.     if (!rows.length || rows[0].map(s => s.trim().replace(/^\uFEFF/, '')).slice(0, 5).join(',') !== '問題,答え,出題回数,正解回数,重要フラグ') {
+594.       throw new Error('CSVの見出しは「問題,答え,出題回数,正解回数,重要フラグ」の5列にしてください。旧3列CSVは取り込めません。');
+595.     }
+
+596.     const cards = [];
+597.     for (let i = 1; i < rows.length; i++) {
+598.       const row = rows[i];
+599.       if (row.every(v => !String(v).trim())) continue;
+600.       if (row.length !== 5) throw new Error(`${i + 1}行目の列数が5ではありません。`);
+
+601.       const [question, answer, shown, correct, important] = row.map(s => String(s).trim());
+602.       if (!question && !answer) throw new Error(`${i + 1}行目の問題と答えが空欄です。`);
+603.       if (!/^(0|[1-9]\d*)$/.test(shown) || !/^(0|[1-9]\d*)$/.test(correct) || !['0','1','9'].includes(important)) {
+604.         throw new Error(`${i + 1}行目の学習履歴が不正です。回数は0以上の整数、重要フラグは0、1、9のいずれかです。`);
+605.       }
+
+606.       const shownCount = Number(shown), correctCount = Number(correct);
+607.       if (!Number.isSafeInteger(shownCount) || !Number.isSafeInteger(correctCount) || correctCount > shownCount) {
+608.         throw new Error(`${i + 1}行目の正解回数が出題回数を超えているか、数値が大きすぎます。`);
+609.       }
+610.       // 内部の管理キーは取込ごとに自動生成。CSVにIDは不要。
+
+611.       const internalId = String(cards.length + 1);
+612.       cards.push({ key: makeKey(bookKey, internalId), book: bookKey, id: internalId,
+613.         question, answer, shownCount, correctCount, important: Number(important), deleted: false });
+614.     }
+615.     if (!cards.length) throw new Error('問題がありません。既存の単語帳は変更しませんでした。');
+
+616.     const oldCards = await getCardsByBook(bookKey);
+617.     if (!confirm(`${book.label}の既存データ（削除済みを含む${oldCards.length}件）を消し、CSVの${cards.length}件に入れ替えます。\nCSVに含まれない最新の学習履歴は失われます。続行しますか？`)) {
+618.       setHomeMessage(`${book.label}の取込を取り消しました。`); return;
+619.     }
+620.     // 同じIndexedDBトランザクション内で旧データ削除→新データ登録。
+
+621.     await new Promise((resolve, reject) => {
+622.       const tx = db.transaction(STORE_NAME, 'readwrite');
+623.       const store = tx.objectStore(STORE_NAME);
+624.       for (const c of oldCards) store.delete(c.key);
+625.       for (const c of cards) store.put(c);
+
+626.       tx.oncomplete = () => resolve();
+627.       tx.onerror = () => reject(tx.error);
+628.       tx.onabort = () => reject(tx.error || new Error('取込中に中断されました'));
+629.     });
+630.     clearResume(bookKey);
+
+631.     await refreshHomeCounts();
+632.     setHomeMessage(`${book.label}: ${cards.length}問を学習履歴付きで入れ替えました。`);
+633.   } catch (err) {
+634.     console.error(err);
+635.     setHomeMessage(`取込エラー: ${err.message}`);
+
+636.   }
+637. }
+638. 
+639. function loadQuestionRate() {
+640.   const saved = Number(localStorage.getItem(RATE_STORAGE_KEY));
+
+641.   questionRate = Number.isInteger(saved) && saved >= 1 && saved <= 10
+642.     ? saved
+643.     : DEFAULT_QUESTION_RATE;
+644. 
+645.   const select = $(""questionRateSelect"");
+
+646.   if (select) select.value = String(questionRate);
+647. }
+648. 
+649. function updateImportantButton() {
+650.   const button = $(""importantButton"");
+
+651.   if (!button) return;
+652. 
+653.   const active = Boolean(currentCard && importantFlag(currentCard) === 1);
+654.   button.classList.toggle(""active"", active);
+655.   button.setAttribute(""aria-pressed"", active ? ""true"" : ""false"");
+
+656. }
+657. 
+658. function updateImportantIndicator() {
+659.   const indicator = $(""importantIndicator"");
+660.   if (!indicator) return;
+
+661. 
+662.   const active = Boolean(currentCard && importantFlag(currentCard) === 1);
+663.   indicator.hidden = !active;
+664. }
+665. 
+
+666. function findColumn(header, names) {
+667.   return header.findIndex(h => names.includes(h));
+668. }
+669. 
+670. function parseCsv(text) {
+
+671.   if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+672. 
+673.   const rows = [];
+674.   let row = [];
+675.   let field = """";
+
+676.   let inQuotes = false;
+677. 
+678.   for (let i = 0; i < text.length; i++) {
+679.     const ch = text[i];
+680. 
+
+681.     if (inQuotes) {
+682.       if (ch === '""') {
+683.         if (text[i + 1] === '""') {
+684.           field += '""';
+685.           i++;
+
+686.         } else {
+687.           inQuotes = false;
+688.         }
+689.       } else {
+690.         field += ch;
+
+691.       }
+692.     } else {
+693.       if (ch === '""') {
+694.         inQuotes = true;
+695.       } else if (ch === "","") {
+
+696.         row.push(field);
+697.         field = """";
+698.       } else if (ch === ""\n"") {
+699.         row.push(field.replace(/\r$/, """"));
+700.         rows.push(row);
+
+701.         row = [];
+702.         field = """";
+703.       } else {
+704.         field += ch;
+705.       }
+
+706.     }
+707.   }
+708. 
+709.   row.push(field.replace(/\r$/, """"));
+710.   if (row.some(v => v !== """")) rows.push(row);
+
+711. 
+712.   return rows;
+713. }
+714. 
+715. function getCard(key) {
+
+716.   return new Promise((resolve, reject) => {
+717.     const tx = db.transaction(STORE_NAME, ""readonly"");
+718.     const req = tx.objectStore(STORE_NAME).get(key);
+719.     req.onsuccess = () => resolve(req.result || null);
+720.     req.onerror = () => reject(req.error);
+
+721.   });
+722. }
+723. 
+724. function putCard(card) {
+725.   return new Promise((resolve, reject) => {
+
+726.     const tx = db.transaction(STORE_NAME, ""readwrite"");
+727.     tx.objectStore(STORE_NAME).put(card);
+728.     tx.oncomplete = () => resolve();
+729.     tx.onerror = () => reject(tx.error);
+730.   });
+
+731. }
+732. 
+733. function getCardsByBook(bookKey) {
+734.   return new Promise((resolve, reject) => {
+735.     const tx = db.transaction(STORE_NAME, ""readonly"");
+
+736.     const index = tx.objectStore(STORE_NAME).index(""book"");
+737.     const req = index.getAll(bookKey);
+738.     req.onsuccess = () => resolve(req.result || []);
+739.     req.onerror = () => reject(req.error);
+740.   });
+
+741. }
+742. 
+743. async function getActiveCards(bookKey) {
+744.   const cards = await getCardsByBook(bookKey);
+745.   return cards.filter(c => !c.deleted && importantFlag(c) !== 9);
+
+746. }
+747. 
+748. async function refreshHomeCounts() {
+749.   if (!db) return;
+750. 
+
+751.   for (const book of BOOKS) {
+752.     const cards = await getActiveCards(book.key);
+753.     const el = $(`count-${book.key}`);
+754.     if (el) el.textContent = `${cards.length}問`;
+755.   }
+
+756. }
+757. 
+758. function setHomeMessage(text) {
+759.   $(""homeMessage"").textContent = text;
+760. }
+
+761. 
+762. function escapeHtml(s) {
+763.   return String(s)
+764.     .replaceAll(""&"", ""&amp;"")
+765.     .replaceAll(""<"", ""&lt;"")
+
+766.     .replaceAll("">"", ""&gt;"")
+767.     .replaceAll('""', ""&quot;"")
+768.     .replaceAll(""'"", ""&#039;"");
+769. }
+770. 
+
+771. 
+772. /* CSV書出し: この端末に登録済みのカードのうち、削除フラグのないものだけを出力 */
+773. function setupCsvExport() {
+774.   const tools = document.querySelector('.home-tools');
+775.   const button = document.createElement('button');
+
+776.   button.id = 'csvExportButton';
+777.   button.type = 'button';
+778.   button.className = 'secondary';
+779.   button.textContent = 'CSVダウンロード';
+780.   tools.insertAdjacentElement('afterend', button);
+
+781.   button.addEventListener('click', () => $('csvExportDialog').showModal());
+782.   const choices = $('csvExportChoices');
+783.   for (const book of BOOKS) {
+784.     const choice = document.createElement('button');
+785.     choice.type = 'button';
+
+786.     choice.textContent = `${book.label}（${book.csv}）`; 
+787.     choice.addEventListener('click', () => exportCsv(book.key));
+788.     choices.appendChild(choice);
+789.   }
+790. }
+
+791. 
+792. function csvCell(value) {
+793.   // 改行・カンマ・引用符を含む問題や答えもExcelで正しく開く
+794.   const s = String(value == null ? '' : value);
+795.   return '""' + s.replaceAll('""', '""""') + '""';
+
+796. }
+797. 
+798. async function exportCsv(bookKey) {
+799.   const book = BOOKS.find(b => b.key === bookKey);
+800.   if (!book) return;
+
+801.   const status = $('csvExportMessage');
+802.   status.textContent = 'CSVを作成しています…';
+803.   try {
+804.     const all = await getCardsByBook(bookKey);
+805.     if (!all.length) throw new Error('この端末にはデータがありません。先にデータ取込をしてください。');
+
+806.     const active = sortByCsvOrder(all.filter(card => !card.deleted));
+807.     const deleted = all.length - active.length;
+808.     const lines = ['問題,答え,出題回数,正解回数,重要フラグ', ...active.map(card => [card.question,card.answer,card.shownCount || 0,card.correctCount || 0,importantFlag(card)].map(csvCell).join(','))];
+809.     // BOM付きUTF-8で、日本語や複数行の答えをExcelに読み込みやすくする
+810.     const blob = new Blob(['\uFEFF', lines.join('\r\n') + '\r\n'], { type:'text/csv;charset=utf-8;' });
+
+811.     const url = URL.createObjectURL(blob);
+812.     const link = document.createElement('a');
+813.     link.href = url;
+814.     link.download = book.csv;
+815.     document.body.appendChild(link);
+
+816.     link.click();
+817.     link.remove();
+818.     setTimeout(() => URL.revokeObjectURL(url), 60000);
+819.     status.textContent = `${book.label}: ${active.length}件を書き出しました（出題停止${active.filter(card => importantFlag(card) === 9).length}件を含む、削除済み${deleted}件を除外）。`;
+820.   } catch (error) {
+
+821.     console.error(error);
+822.     status.textContent = `書出しエラー: ${error.message}`;
+823.   }
+824. }","001. 複数行コメントを開始する。
+002. このコードがiPhone用単語帳のものであることを説明する。
+003. 空白行。
+004. GitHubに配置するCSVファイルの一覧を示す。
+005. 英語の問題を格納するCSVファイル名を示す。
+
+006. 情報処理の問題を格納するCSVファイル名を示す。
+007. その他の問題を格納するCSVファイル名を示す。
+008. 空白行。
+009. CSVの先頭行に列名を置くことを説明する。
+010. CSVの列を問題、答え、出題回数、正解回数、重要フラグの順に指定するコメント。
+
+011. 複数行コメントを終了する。
+012. 空白行。
+013. 定数BOOKSに、各単語帳の設定をまとめた配列を格納する。
+014. 英語用の識別名english、表示名「英語」、CSV名english.csvをオブジェクトとして格納する。
+015. 情報用の識別名infotech、表示名「情報」、CSV名infotech.csvをオブジェクトとして格納する。
+
+016. その他用の識別名guide、表示名「その他」、CSV名other.csvをオブジェクトとして格納する。
+017. BOOKSの配列の定義を終了する。
+018. 空白行。
+019. DB_NAMEにIndexedDBのデータベース名WordbookDBを格納する。
+020. DB_VERSIONにデータベースのバージョン番号1を格納する。
+
+021. STORE_NAMEに問題データを保存するオブジェクトストア名cardsを格納する。
+022. 出題率をlocalStorageに保存する際のキー名をRATE_STORAGE_KEYに格納する。
+023. 初期出題率を表す数値5をDEFAULT_QUESTION_RATEに格納する。
+024. 文字サイズをlocalStorageに保存する際のキー名をFONT_SIZE_STORAGE_KEYに格納する。
+025. 空白行。
+
+026. 後でIndexedDBの接続先を格納する変数dbを宣言する。
+027. appReadyをfalseにし、アプリの初期化が未完了であることを示す。
+028. currentBookをnullにし、単語帳が未選択であることを示す。
+029. currentCardをnullにし、問題が未選択であることを示す。
+030. showingAnswerをfalseにし、解答を表示していない状態にする。
+
+031. 問題面と解答面のスクロール位置を別々に保存することを説明するコメント。
+032. questionScrollTopに0を格納し、問題面の縦スクロール位置を初期化する。
+033. answerScrollTopに0を格納し、解答面の縦スクロール位置を初期化する。
+034. fontSizeに初期文字サイズ34を格納する（単位はpx）。
+035. touchStartXにnullを格納し、タッチ開始時の横座標を記憶する準備をする。
+
+036. touchStartYにnullを格納し、タッチ開始時の縦座標を記憶する準備をする。
+037. touchStartTimeに0を格納し、タッチ開始時刻を記録する準備をする。
+038. ignoreNextCardClickをfalseにし、タッチ後のクリックを無視する制御フラグを初期化する。
+039. touchMovedをfalseにし、タッチ中に指が移動したかを記録するフラグを初期化する。
+040. touchIdentifierをnullにし、追跡する指の識別番号を初期化する。
+
+041. questionRateに23行目の初期出題率5を格納する。
+042. 学習モードをlocalStorageに保存するときのキー名をMODE_STORAGE_KEYに格納する。
+043. studyModeにrandomを格納してランダム出題を初期モードにする。
+044. lastSequentialIdをnullにし、順番出題で直前の問題IDを記憶する準備をする。
+045. advancingをfalseにし、問題移動などの処理が実行中かどうかを管理して二重実行を防ぐ。
+
+046. RESUME_PREFIXに学習再開位置を保存するキーの共通接頭辞を格納する。
+047. resumeKey関数は共通接頭辞、単語帳の識別名、学習モードを連結した保存キーを返す。
+048. 現在の学習位置を保存するsaveResume関数を定義する。
+049. 単語帳や問題が未選択、削除済み、又は重要フラグ9なら保存せず関数を終了する。
+050. 現在の問題IDを文字列に変換し、単語帳とモードごとのキーでlocalStorageに保存する。
+
+051. 保存時の例外を捕捉し、警告とエラー内容を開発者コンソールに表示する。
+052. 48行目から始まるsaveResume関数の定義を終了する。
+053. 保存済みの学習位置から再開する問題を探すrestoreResume関数を定義する。
+054. tryブロックを開始し、以降の処理で発生する例外をcatchで処理できるようにする。
+055. 単語帳と現在の学習モードに対応する保存済み問題IDをlocalStorageから取得する。
+
+056. 保存済みIDが存在しなければnullを返して終了する。
+057. IDが一致する問題を探し、なければランダム時はnull、順番出題時は保存IDの次の候補を返す。
+058. 取得処理で例外が発生したらnullを返して再開位置なしとして扱う。
+059. 53行目から始まるrestoreResume関数の定義を終了する。
+060. 指定単語帳の再開位置を消去するclearResume関数を定義する。
+
+061. forward、reverse、randomの全モードについてlocalStorageの再開位置を削除する。
+062. 削除時に例外が発生したらコンソールに警告を出す。
+063. 60行目から始まるclearResume関数の定義を終了する。
+064. 空白行。
+065. 学習モードのボタンの状態を更新するupdateModeButtons関数を定義する。
+
+066. CSSセレクタでモードボタンをすべて取得し、forEachで順に処理する。
+067. ボタンのdata-modeが現在のstudyModeと一致するかをaria-pressed属性に設定する。
+068. 66行目から始まるforEachの各要素に対する処理を終了する。
+069. ランダム出題以外では出題率選択欄を無効にする。
+070. 現在の問題が存在しないときは番号ジャンプボタンを無効にする。
+
+071. 65行目から始まるupdateModeButtons関数の定義を終了する。
+072. 空白行。
+073. 学習モードの初期設定とクリック処理を登録するsetupStudyModes関数を定義する。
+074. localStorageから以前保存した学習モードを取得する。
+075. 保存値がforward、reverse、randomのいずれかならstudyModeに代入する。
+
+076. モードボタンをすべて取得し、各ボタンに対して処理を行う。
+077. 各モードボタンにクリック時の処理を登録する。
+078. クリックされたボタンのdata-modeをstudyModeに代入する。
+079. 選択した学習モードをlocalStorageに保存する。
+080. モードボタンの表示状態を更新する。
+
+081. 77行目から始まるイベント発生時のコールバック処理を終了する。
+082. 76行目から始まるforEachの各要素に対する処理を終了する。
+083. 初期設定に合わせてモードボタンの表示状態を更新する。
+084. 73行目から始まるsetupStudyModes関数の定義を終了する。
+085. 空白行。
+
+086. 問題をCSVの元の並び順に整列するsortByCsvOrder関数を定義する。
+087. スプレッド構文で配列を複製し、問題IDを数値化して昇順に並べ替えた配列を返す。
+088. 86行目から始まるsortByCsvOrder関数の定義を終了する。
+089. 空白行。
+090. 順番出題で次に表示する問題を決定するchooseSequentialCard関数を定義する。
+
+091. 問題をIDの昇順に並べた配列をorderedに格納する。
+092. reverseモードなら配列を逆順にして降順にする。
+093. 直前の問題IDがない場合は並べ替え後の先頭問題を返す。
+094. findで直前のIDより先に位置する問題を探す条件式を開始する。
+095. 降順なら小さいID、昇順なら大きいIDを探し、見つからなければ先頭問題に戻る。
+
+096. 90行目から始まるchooseSequentialCard関数の定義を終了する。
+097. 空白行。
+098. $という関数を定義し、HTMLのidを指定するだけで対応する要素を取得できるようにする。
+099. 空白行。
+100. アプリの初期化を行う非同期関数initializeAppを定義する。
+
+101. tryブロックを開始し、以降の処理で発生する例外をcatchで処理できるようにする。
+102. ホーム画面の単語帳ボタンに必要な処理を設定する。
+103. CSV取込ダイアログのボタンを作成する。
+104. 各種ボタンやタッチ操作のイベントを登録する。
+105. CSVダウンロード用のボタンを設定する。
+
+106. 保存済みの文字サイズを読み込んで適用する。
+107. 保存済みの出題率を読み込んで適用する。
+108. 学習モードの設定を復元しボタンを初期化する。
+109. openDBの完了をawaitで待ち、データベース接続をdbに格納する。
+110. 各単語帳の出題可能件数を取得してホーム画面に反映する。
+
+111. appReadyをtrueに変更し、初期化完了を示す。
+112. ホーム画面のメッセージを空文字にして消去する。
+113. tryブロックを終了し、発生した例外を受け取るcatchブロックを開始する。
+114. 初期化エラーをコンソールに出力する。
+115. 初期化失敗の理由と画面更新を促すメッセージを表示する。
+
+116. 113行目から始まる例外処理のcatchブロックを終了する。
+117. 100行目から始まるinitializeApp関数の定義を終了する。
+118. 空白行。
+119. JavaScriptを後から読み込んだ場合でも初期化するためのコメント。
+120. HTMLの読み込みがまだ完了していないかを判定する。
+
+121. DOMContentLoaded発生時にinitializeAppを一度だけ実行するよう登録する。
+122. 直前の条件が成立しなかった場合に実行するelseブロックを開始する。
+123. HTMLが既に読み込まれている場合は直ちに初期化する。
+124. 122行目から始まる条件分岐のelseブロックを終了する。
+125. 空白行。
+
+126. IndexedDBを開くopenDB関数を定義する。
+127. 非同期のDB接続結果をPromiseとして返し、成功と失敗の通知を用意する。
+128. データベース名とバージョンを指定してIndexedDBを開く要求を出す。
+129. 空白行。
+130. DBの新規作成やバージョン更新時に実行する処理を登録する。
+
+131. イベントの結果からデータベース接続を取得する。
+132. cardsストアがまだ存在しない場合だけ新規作成する条件を指定する。
+133. keyプロパティを主キーとしてcardsオブジェクトストアを作成する。
+134. bookプロパティで検索できるインデックスを作り、同じ単語帳名の重複を許可する。
+135. 132行目から始まるif条件に対応する処理ブロックを終了する。
+
+136. 130行目から始まるアロー関数の処理を終了する。
+137. 空白行。
+138. DBを開けたら接続オブジェクトをresolveで返しPromiseを成功させる。
+139. DBを開けなかったらエラーをrejectに渡してPromiseを失敗させる。
+140. 127行目から始まるPromiseの実行関数を終了する。
+
+141. 126行目から始まるopenDB関数の定義を終了する。
+142. 空白行。
+143. 単語帳名と問題IDから一意の管理キーを作るmakeKey関数を定義する。
+144. IDを文字列化し前後の空白を除去して、単語帳名:IDという形式で返す。
+145. 143行目から始まるmakeKey関数の定義を終了する。
+
+146. 空白行。
+147. ホーム画面の単語帳ボタンを設定するbuildHomeButtons関数を定義する。
+148. BOOKS配列の単語帳設定をfor...ofで一つずつ取り出す。
+149. data-book属性が単語帳の識別名と一致するHTMLボタンを取得する。
+150. 対応ボタンが存在しなければ単語帳名を含む例外を発生させる。
+
+151. ボタンのクリック時に実行する非同期処理を登録する。
+152. 初期化が未完了なら警告を表示し、学習開始処理を中止する。
+153. 選択した単語帳の学習開始処理が完了するまで待つ。
+154. 学習開始で例外が発生したらエラーの理由をホーム画面に表示する。
+155. 151行目から始まるイベント発生時のコールバック処理を終了する。
+
+156. 148行目から始まるforループの処理ブロックを終了する。
+157. 147行目から始まるbuildHomeButtons関数の定義を終了する。
+158. 空白行。
+159. CSV取込ダイアログのボタンを作るbuildDialogButtons関数を定義する。
+160. importChoices要素の中身を消去し、ボタンの重複作成を防ぐ。
+
+161. 空白行。
+162. BOOKSの各単語帳設定についてボタンを作るループを開始する。
+163. HTMLのbutton要素を新規作成してimportBtnに格納する。
+164. ボタンのtypeをbuttonにし、フォーム送信を行わない通常ボタンにする。
+165. 単語帳の表示名に「を取り込む」を付けてボタンの文字にする。
+
+166. 取込ボタンを押した際の非同期処理を登録する。
+167. CSV取込ダイアログを閉じる。
+168. 選択された単語帳のCSVを取り込む処理を実行して完了を待つ。
+169. 166行目から始まるイベント発生時のコールバック処理を終了する。
+170. 作成した取込ボタンをimportChoices要素の末尾に追加する。
+
+171. 空白行。
+172. 空白行。
+173. 162行目から始まるforループの処理ブロックを終了する。
+174. 159行目から始まるbuildDialogButtons関数の定義を終了する。
+175. 空白行。
+
+176. 旧形式の真偽値と新形式の数値フラグを両方扱う旨のコメント。
+177. 問題の重要フラグを統一した数値に変換するimportantFlag関数を定義する。
+178. importantを数値化し、9なら9、1なら1、それ以外なら0を返す。
+179. 177行目から始まるimportantFlag関数の定義を終了する。
+180. 空白行。
+
+181. 各画面操作に対するイベントを登録するbindEvents関数を定義する。
+182. データ取込ボタンを押すと初期化済みなら取込ダイアログを開き、未完了なら警告する。
+183. 画面更新ボタンを押したときrefreshAppFromServerを実行するよう登録する。
+184. 空白行。
+185. 出題率選択欄の値が変化したときの処理を登録する。
+
+186. 選択値を数値に変換し、無効なら初期値を使い、1から10の範囲に収める。
+187. 新しい出題率を文字列としてlocalStorageに保存する。
+188. 185行目から始まるイベント発生時のコールバック処理を終了する。
+189. 空白行。
+190. 重要ボタンのクリック時に実行する非同期処理を登録する。
+
+191. 問題が未選択又は移動処理中なら重要フラグ変更を中止する。
+192. 重要フラグが1なら0に、それ以外なら1に切り替える。
+193. 変更された問題データをIndexedDBに保存して完了を待つ。
+194. 重要ボタンの表示を更新する。
+195. 問題画面の重要マークの表示を更新する。
+
+196. 190行目から始まるイベント発生時のコールバック処理を終了する。
+197. 空白行。
+198. 出題停止ボタンを押したときの非同期処理を登録する。
+199. 問題が未選択又は別の移動処理中なら何もしない。
+200. advancingをtrueにし、他の問題操作の二重実行を防ぐ。
+
+201. 出題停止確認ダイアログのHTML要素を取得する。
+202. ダイアログの回答をPromiseで受け取り、閉じられるまで待つ。
+203. ダイアログの初期戻り値をcancelに設定する。
+204. ダイアログが閉じたとき、戻り値がstopかどうかを一度だけresolveに渡す。
+205. 確認ダイアログをモーダル表示する。
+
+206. 202行目から始まるPromiseの実行関数を終了する。
+207. 停止が承認されなかった場合は処理中フラグを戻して終了する。
+208. 現在の問題への参照をcardに格納する。
+209. 変更に失敗した場合に備えて元の重要フラグを記憶する。
+210. tryブロックを開始し、以降の処理で発生する例外をcatchで処理できるようにする。
+
+211. 重要フラグを9に変更して出題停止状態にする。
+212. 変更した問題をIndexedDBに保存する。
+213. 保存に失敗したら元の重要フラグに戻して例外を再送出する。
+214. 出題停止した問題の代わりに次の問題を表示する。
+215. 出題停止処理が失敗した場合はエラー理由を警告ダイアログに表示する。
+
+216. 成功・失敗にかかわらず処理中フラグをfalseに戻す。
+217. 198行目から始まるイベント発生時のコールバック処理を終了する。
+218. 空白行。
+219. トップボタンを押したときgoHome関数でホーム画面に戻るよう登録する。
+220. 空白行。
+
+221. 正解ボタンのクリック時に実行する非同期処理を登録する。
+222. 問題が未選択又は移動処理中なら採点を中止する。
+223. 処理中フラグをtrueにして連続操作による二重採点を防ぐ。
+224. tryブロックを開始し、以降の処理で発生する例外をcatchで処理できるようにする。
+225. 現在の問題の出題回数を1増やす。
+
+226. 現在の問題の正解回数を1増やす。
+227. 更新した学習履歴をDBに保存する。
+228. 次の問題を選択して表示する。
+229. 処理結果にかかわらずadvancingをfalseに戻す。
+230. 221行目から始まるイベント発生時のコールバック処理を終了する。
+
+231. 空白行。
+232. 不正解ボタンのクリック時に実行する非同期処理を登録する。
+233. 問題が未選択又は移動処理中なら採点を中止する。
+234. 処理中フラグをtrueにして二重採点を防ぐ。
+235. tryブロックを開始し、以降の処理で発生する例外をcatchで処理できるようにする。
+
+236. 出題回数だけを1増やし、正解回数は変更しない。
+237. 更新した学習履歴をDBに保存する。
+238. 次の問題を表示する。
+239. 処理結果にかかわらずadvancingをfalseに戻す。
+240. 232行目から始まるイベント発生時のコールバック処理を終了する。
+
+241. 空白行。
+242. 削除ボタンのクリック時に実行する非同期処理を登録する。
+243. 問題が未選択又は移動処理中なら削除を中止する。
+244. 削除確認ダイアログで承認されなければ処理を終了する。
+245. 空白行。
+
+246. 処理中フラグをtrueにして二重操作を防ぐ。
+247. tryブロックを開始し、以降の処理で発生する例外をcatchで処理できるようにする。
+248. 現在の問題のdeletedをtrueにし、論理削除済みとして扱う。
+249. 削除フラグを変更した問題をDBに保存する。
+250. 次の出題可能な問題を表示する。
+
+251. 成功・失敗にかかわらず処理中フラグをfalseに戻す。
+252. 242行目から始まるイベント発生時のコールバック処理を終了する。
+253. 空白行。
+254. 番号ジャンプボタンのクリック時にopenJumpDialogを呼ぶ。
+255. ジャンプ用フォームの送信時にjumpToNumberを呼ぶ。
+
+256. ジャンプ用テンキーのクリックイベントを登録する。
+257. クリックされた要素又はその祖先からdata-key付きのボタンを探す。
+258. ボタンが見つからなければ何もしない。
+259. 問題番号入力欄をinputに格納する。
+260. 押されたボタンのdata-key属性をkeyに格納する。
+
+261. clearキーの場合は入力欄を空文字にして全消去する。
+262. backキーの場合はsliceで入力欄の末尾1文字を削除する。
+263. 数字1文字であり、入力済み桁数が最大問題番号の桁数未満かを判定する。
+264. 入力欄に押された数字を追加し、不要な先頭の0を正規表現で除去する。
+265. 直前に開始した関数又は制御ブロックを閉じる。
+
+266. ジャンプ入力欄のエラーメッセージを消去する。
+267. 256行目から始まるイベント発生時のコールバック処理を終了する。
+268. キャンセルボタンを押したときジャンプダイアログを閉じる。
+269. 文字拡大ボタンでchangeFontに2を渡し、文字サイズを2px増やす。
+270. 文字縮小ボタンでchangeFontに-2を渡し、文字サイズを2px減らす。
+
+271. 空白行。
+272. タップは表裏の切替、横スワイプは問題移動に使う旨のコメント。
+273. 縦スクロールや長押し文字選択はブラウザの標準動作に任せる旨のコメント。
+274. 問題と解答を表示するcard要素を取得する。
+275. 文字が選択中かを判定するhasSelection関数を定義する。
+
+276. ブラウザで現在選択されている文字範囲を取得する。
+277. 選択情報があり、選択範囲が空でなく文字列がある場合にtrueを返す。
+278. 275行目から始まるアロー関数の処理を終了する。
+279. 問題カードのクリックイベントを登録する。
+280. タッチ処理後などクリック無視フラグがtrueなら切替処理を行わない。
+
+281. 文字が選択されている場合は表裏を切り替えない。
+282. toggleSideを呼んで問題と解答を切り替える。
+283. 279行目から始まるイベント発生時のコールバック処理を終了する。
+284. カードに対するキーボード押下イベントを登録する。
+285. 押されたキーがEnter又は空白キーかを判定する。
+
+286. キー押下によるブラウザの標準動作を抑止する。
+287. 問題と解答の表示を切り替える。
+288. 285行目から始まるif条件に対応する処理ブロックを終了する。
+289. 284行目から始まるイベント発生時のコールバック処理を終了する。
+290. マウス操作ではタッチによるクリック抑止を解除する旨のコメント。
+
+291. ポインターがカードに触れたときのイベントを登録する。
+292. マウス操作であればignoreNextCardClickをfalseにしてクリックを有効にする。
+293. 291行目から始まるイベント発生時のコールバック処理を終了する。
+294. 指がカードに触れたときのtouchstartイベントを登録する。
+295. 後から発生するクリックによる二重の表裏切替を防ぐため無視フラグをtrueにする。
+
+296. 指の移動を示すtouchMovedをfalseに初期化する。
+297. 画面に触れている指の数が1本でないかを判定する。
+298. タッチ開始X座標をnullにして追跡を無効にする。
+299. 追跡中の指の識別番号をnullに戻す。
+300. 複数指の操作はこの処理の対象外として終了する。
+
+301. 297行目から始まるif条件に対応する処理ブロックを終了する。
+302. 最初の指のタッチ情報をtouchに格納する。
+303. 指に割り当てられた識別番号をtouchIdentifierに記憶する。
+304. タッチ開始時の画面内横座標を保存する。
+305. タッチ開始時の画面内縦座標を保存する。
+
+306. Date.nowで取得した現在時刻（ミリ秒）をタッチ開始時刻として記録する。
+307. passive:trueでtouchstartの登録を終了し、標準スクロールを妨げないことを示す。
+308. 指が動いたときのtouchmoveイベントを登録する。
+309. タッチ開始X座標がnullなら追跡対象がないため終了する。
+310. タッチ情報を配列化し、開始時と同じ識別番号の指を探す。
+
+311. 対象の指が見つからない又は指が1本でないかを判定する。
+312. 開始X座標をnullにして追跡を無効にする。
+313. 指の移動判定を中止する。
+314. 311行目から始まるif条件に対応する処理ブロックを終了する。
+315. 横又は縦の移動量の絶対値が10pxを超えた場合、指が移動したと記録する。
+
+316. passive:trueを指定してtouchmoveの登録を終了する。
+317. 指がカードから離れたときのtouchendイベントを登録する。
+318. タッチ開始位置が未記録なら操作判定を中止する。
+319. 離れた指の一覧から追跡していた識別番号と一致する指を探す。
+320. 対象の指が見つからなければ処理を終了する。
+
+321. 終了X座標から開始X座標を引いて横移動量dxを計算する。
+322. 終了Y座標から開始Y座標を引いて縦移動量dyを計算する。
+323. 現在時刻から開始時刻を引き、タッチ継続時間をミリ秒で求める。
+324. タッチ開始X座標をnullに戻す。
+325. タッチ開始Y座標をnullに戻す。
+
+326. 追跡した指の識別番号をnullに戻す。
+327. 文字選択中、450ms以上の長押し、又は別の指が残っている場合は操作を無視する。
+328. 横移動が55pxを超え、縦移動の1.3倍より大きい場合に横スワイプと判定する。
+329. イベントが取り消し可能ならブラウザの標準動作を抑止する。
+330. 右スワイプなら1、左なら-1を問題移動関数に渡し、戻り値は使用しない。
+
+331. スワイプでなく、指の移動記録がなく横・縦とも10px以内ならタップと判定する。
+332. タップはtouchendだけで処理し、その後のclickは無視する旨のコメント。
+333. イベントが取り消し可能なら標準動作を抑止する。
+334. タップ操作として問題と解答を切り替える。
+335. 331行目から始まる条件分岐のelseブロックを終了する。
+
+336. passive:falseを指定し、必要な場合にpreventDefaultを実行できるようにする。
+337. タッチ操作が途中で中断された場合の処理を登録する。
+338. タッチ開始X座標をnullに戻す。
+339. タッチ開始Y座標をnullに戻す。
+340. 追跡した指の識別番号をnullに戻す。
+
+341. 中断後のクリックを無視するためフラグをtrueにする。
+342. passive:trueを指定してtouchcancelイベントの登録を終了する。
+343. 空白行。
+344. 181行目から始まるbindEvents関数の定義を終了する。
+345. 空白行。
+
+346. 空白行。
+347. GitHub PagesからHTMLを再取得し、古いService Workerとキャッシュを整理する旨のコメント。
+348. IndexedDBとlocalStorageの単語・学習履歴・設定は削除しない旨のコメント。
+349. サーバから最新画面を取得する非同期関数refreshAppFromServerを定義する。
+350. 画面更新ボタンを取得する。
+
+351. 更新中の二重操作を防ぐためボタンを無効にする。
+352. 最新画面の確認中であることをホーム画面に表示する。
+353. tryブロックを開始し、以降の処理で発生する例外をcatchで処理できるようにする。
+354. 現在のページURLからURLオブジェクトを作成する。
+355. refreshパラメータに現在時刻を付け、古いキャッシュの利用を避ける。
+
+356. 通信不能や404のまま画面更新しないよう事前確認する旨のコメント。
+357. no-storeを指定し、更新用URLのHTMLをネットワークから取得する。
+358. HTTP応答が成功でなければステータスコードを含む例外を発生させる。
+359. 取得したHTTP応答の本文を文字列として読み込む。
+360. HTMLにhomeScreenのidとapp.jsの文字列が両方あるかを確認する。
+
+361. 必要な文字列がなければ単語帳のページでないとして例外を発生させる。
+362. 360行目から始まるif条件に対応する処理ブロックを終了する。
+363. 空白行。
+364. ブラウザがService Workerに対応しているか確認する。
+365. 登録済みのService Worker一覧を取得する。
+
+366. 登録されているService Workerを一つずつ処理する。
+367. この単語帳のディレクトリを管理する登録だけ解除する旨のコメント。
+368. 登録のscopeのパスが現在の単語帳ディレクトリのパスと一致するか確認する。
+369. 一致したService Workerの登録を解除して完了を待つ。
+370. 368行目から始まるif条件に対応する処理ブロックを終了する。
+
+371. 366行目から始まるforループの処理ブロックを終了する。
+372. 364行目から始まるif条件に対応する処理ブロックを終了する。
+373. ブラウザがCacheStorage APIに対応しているか確認する。
+374. 保存されているキャッシュ名の一覧を取得する。
+375. 他のWebアプリのキャッシュには触れない意図を説明するコメント。
+
+376. キャッシュ名を一つずつ処理する。
+377. キャッシュ名にwordbook又はtangoが含まれていれば大文字小文字を区別せず削除する。
+378. 376行目から始まるforループの処理ブロックを終了する。
+379. 373行目から始まるif条件に対応する処理ブロックを終了する。
+380. 最新版を読み込む旨のメッセージを表示する。
+
+381. 更新用URLへ移動し、現在の履歴項目を置き換える。
+382. tryブロックを終了し、発生した例外を受け取るcatchブロックを開始する。
+383. 更新時に発生したエラーをコンソールに出力する。
+384. 更新できなかった理由と通信確認を促すメッセージを表示する。
+385. 更新ボタンを再び有効にする。
+
+386. 382行目から始まる例外処理のcatchブロックを終了する。
+387. 349行目から始まるrefreshAppFromServer関数の定義を終了する。
+388. 空白行。
+389. 指定された単語帳の学習を開始する非同期関数startStudyを定義する。
+390. 順番出題の直前IDをnullに初期化する。
+
+391. BOOKSから指定された識別名と一致する単語帳を探しcurrentBookに格納する。
+392. 対応する単語帳がなければ処理を終了する。
+393. 空白行。
+394. 指定単語帳の出題可能な問題をDBから取得する。
+395. 出題可能な問題数が0かを確認する。
+
+396. 未取込・削除・出題停止などで問題がない旨をホーム画面に表示する。
+397. 学習画面に移行せず処理を終了する。
+398. 395行目から始まるif条件に対応する処理ブロックを終了する。
+399. 空白行。
+400. ホーム画面からactiveクラスを外す。
+
+401. 学習画面にactiveクラスを付け、表示を切り替える。
+402. 保存された学習位置から再開する問題を取得する。
+403. 再開する問題が見つかればその問題を表示する。
+404. 再開位置がなければnextCardで新しい問題を選択する。
+405. 389行目から始まるstartStudy関数の定義を終了する。
+
+406. 空白行。
+407. ホーム画面に戻るgoHome関数を定義する。
+408. 問題移動などの処理中ならホームへの移動を中止する。
+409. 現在の問題位置をlocalStorageに保存する。
+410. 選択中の単語帳をnullに戻す。
+
+411. 表示中の問題をnullに戻す。
+412. 番号ジャンプボタンを無効にする。
+413. 解答表示フラグをfalseに戻す。
+414. 学習画面からactiveクラスを外す。
+415. ホーム画面にactiveクラスを付ける。
+
+416. ホーム画面の各単語帳の問題数を更新する。
+417. 407行目から始まるgoHome関数の定義を終了する。
+418. 空白行。
+419. 次の問題を選択して表示する非同期関数nextCardを定義する。
+420. 単語帳が選択されていなければ終了する。
+
+421. 空白行。
+422. 現在の単語帳から出題可能な問題の一覧を取得する。
+423. 出題可能な問題が0件かを確認する。
+424. 現在の問題をnullにして未選択状態にする。
+425. 番号ジャンプボタンを無効にする。
+
+426. カード本文に出題可能な問題がない旨を表示する。
+427. 問題番号の表示を0 / 0に設定する。
+428. 重要ボタンの状態を更新する。
+429. 重要マークの表示を更新する。
+430. 問題選択処理を終了する。
+
+431. 423行目から始まるif条件に対応する処理ブロックを終了する。
+432. 空白行。
+433. 現在の学習モードに応じて問題を選ぶ条件演算子を開始する。
+434. randomモードなら重み付きランダム選択関数chooseCardを実行する。
+435. random以外なら直前IDと出題方向から順番出題の問題を選ぶ。
+
+436. 選択した問題と問題一覧をdisplayNewCardに渡して表示する。
+437. 419行目から始まるnextCard関数の定義を終了する。
+438. 空白行。
+439. スワイプで前後の問題へ移動しても採点・出題回数は変更しない旨のコメント。
+440. 指定方向に隣接する問題へ移動する非同期関数を定義する。
+
+441. 単語帳や問題が未選択、又は処理中なら移動しない。
+442. 処理中フラグをtrueにする。
+443. tryブロックを開始し、以降の処理で発生する例外をcatchで処理できるようにする。
+444. 出題可能な問題を取得し、CSVの元の順番に並べる。
+445. 現在の問題と同じ管理キーを持つ問題の配列内の位置を取得する。
+
+446. 現在の位置にdirection（1又は-1）を加えて移動先の添字を求める。
+447. 現在の問題が見つからないか、移動先が配列の範囲外なら移動しない。
+448. 移動先の問題をdisplayNewCardで表示する。
+449. tryブロックを終了し、発生した例外を受け取るcatchブロックを開始する。
+450. 問題の移動に失敗した理由を警告ダイアログに表示する。
+
+451. 処理結果にかかわらずadvancingをfalseに戻す。
+452. 440行目から始まるswipeToAdjacentCard関数の定義を終了する。
+453. 空白行。
+454. 指定問題を新しく表示するdisplayNewCard関数を定義する。
+455. 選択された問題をcurrentCardに格納する。
+
+456. ランダム以外のモードなら現在の問題IDを数値化して直前IDに記憶する。
+457. 番号ジャンプボタンを有効にする。
+458. showingAnswerをfalseにして問題面から表示する。
+459. 問題面のスクロール記憶位置を0に初期化する。
+460. 解答面のスクロール記憶位置を0に初期化する。
+
+461. renderCardで本文、問題番号、正解率などを表示する。
+462. カードの実際の縦スクロール位置を先頭に戻す。
+463. 表示した問題のIDを再開位置として保存する。
+464. 454行目から始まるdisplayNewCard関数の定義を終了する。
+465. 空白行。
+
+466. ジャンプ番号は削除・停止を除いたCSV昇順の位置である旨のコメント。
+467. ジャンプ対象の問題一覧を格納する空配列jumpCardsを宣言する。
+468. 番号ジャンプダイアログを開く非同期関数を定義する。
+469. 単語帳や問題が未選択、又は処理中なら終了する。
+470. 処理中フラグをtrueにする。
+
+471. tryブロックを開始し、以降の処理で発生する例外をcatchで処理できるようにする。
+472. 出題可能な問題をCSVの昇順に並べ、jumpCardsに格納する。
+473. ジャンプ対象が0件なら終了する。
+474. ジャンプ番号入力欄を取得する。
+475. 入力欄を空文字にして初期化する。
+
+476. 入力可能な問題番号の範囲を1から問題総数まで表示する。
+477. 前回のジャンプエラー表示を消去する。
+478. ジャンプダイアログをモーダル表示する。
+479. テンキーの先頭ボタンにキーボードのフォーカスを移す。
+480. tryブロックを終了し、発生した例外を受け取るcatchブロックを開始する。
+
+481. 問題番号の取得に失敗した理由を警告表示する。
+482. 成功・失敗にかかわらず処理中フラグをfalseに戻す。
+483. 468行目から始まるopenJumpDialog関数の定義を終了する。
+484. 空白行。
+485. 入力された問題番号へ移動する非同期関数jumpToNumberを定義する。
+
+486. フォーム送信によるページ遷移などの標準動作を抑止する。
+487. 単語帳が未選択又は処理中であれば終了する。
+488. ジャンプ番号入力欄の値を数値に変換する。
+489. 処理中フラグをtrueにする。
+490. tryブロックを開始し、以降の処理で発生する例外をcatchで処理できるようにする。
+
+491. 最新の出題可能問題をDBから取得し、CSVの昇順に並べる。
+492. 入力値が安全な整数でないか、1から問題総数までの範囲外かを判定する。
+493. 入力可能な範囲をエラーとしてジャンプダイアログに表示する。
+494. 不正な番号では移動せず終了する。
+495. 492行目から始まるif条件に対応する処理ブロックを終了する。
+
+496. 配列は0始まりなので入力番号から1を引き、該当問題を表示する。
+497. 移動が完了したためジャンプダイアログを閉じる。
+498. tryブロックを終了し、発生した例外を受け取るcatchブロックを開始する。
+499. 問題移動時のエラー理由をダイアログ内に表示する。
+500. 処理結果にかかわらず処理中フラグをfalseに戻す。
+
+501. 485行目から始まるjumpToNumber関数の定義を終了する。
+502. 空白行。
+503. 出題回数の最低優先枠は設けず、正解率と重要フラグで重みを決める旨のコメント。
+504. 重み付きランダム出題を行うchooseCard関数を定義する。
+505. 出題率Nは正解率0%の問題を100%の問題のN倍出やすくする設定である旨のコメント。
+
+506. 重要問題は実際の正解率にかかわらず0%相当の重みを与える旨のコメント。
+507. mapで各問題の出題の重みを計算する配列weightsを作る。
+508. 出題済みなら正解回数を出題回数で割り、未出題なら0として実効正解率を計算する。
+509. 空白行。
+510. 重要フラグが1であるかを確認する。
+
+511. 重要問題の実効正解率を強制的に0にする。
+512. 510行目から始まるif条件に対応する処理ブロックを終了する。
+513. 空白行。
+514. 正解率0%なら出題率N、100%なら重み1、その間を直線的に補間する旨のコメント。
+515. 実効正解率に応じて1からquestionRateまでの出題の重みを計算して返す。
+
+516. 507行目から始まるmapの各要素に対する変換処理を終了する。
+517. 空白行。
+518. reduceで全問題の重みを加算し、その合計をtotalに格納する。
+519. Math.randomで0以上、重み合計未満の乱数を作る。
+520. 空白行。
+
+521. 問題配列を先頭から末尾まで添字iで順に走査する。
+522. 乱数rから現在の問題の重みを差し引く。
+523. rが0以下になった時点の問題を選択して返す。
+524. 521行目から始まるforループの処理ブロックを終了する。
+525. 丸め誤差などでループ内に選択されなければ最後の問題を返す。
+
+526. 504行目から始まるchooseCard関数の定義を終了する。
+527. 空白行。
+528. 配列から一つの要素を均等な確率で選ぶrandomOne関数を定義する。
+529. 配列長に乱数を掛けて小数点以下を切り捨て、その添字の要素を返す。
+530. 528行目から始まるrandomOne関数の定義を終了する。
+
+531. 空白行。
+532. 現在の問題の本文や進捗を画面に表示するrenderCard関数を定義する。
+533. 現在の問題が存在しなければ表示処理を終了する。
+534. 空白行。
+535. showingAnswerがtrueなら解答、falseなら問題文をcardTextに表示する。
+
+536. 空白行。
+537. 出題回数が0でないかに応じて正解率を求める条件演算子を開始する。
+538. 出題済みなら正解回数を出題回数で割り100倍し、四捨五入して整数の百分率にする。
+539. 未出題なら正解率を0にする。
+540. 空白行。
+
+541. 出題可能な全問題数をtotalに格納する。
+542. CSV昇順に並べた問題一覧で現在の問題の位置を探し、1を足して表示用番号にする。
+543. 進捗表示要素progressTextの本文への代入を開始する。
+544. 現在番号、全問題数、出題回数、正解率をテンプレート文字列で組み立てて表示する。
+545. 空白行。
+
+546. 重要ボタンの状態を更新する。
+547. 重要マークの表示状態を更新する。
+548. 532行目から始まるrenderCard関数の定義を終了する。
+549. 空白行。
+550. 問題面と解答面を切り替えるtoggleSide関数を定義する。
+
+551. 問題が存在しない又は処理中なら切替を行わない。
+552. カードのHTML要素を取得する。
+553. 本文変更前に現在の読みかけ位置を保存する旨のコメント。
+554. 解答表示中なら現在の縦スクロール位置を0以上に補正して解答用変数に保存する。
+555. 問題表示中なら現在の縦スクロール位置を0以上に補正して問題用変数に保存する。
+
+556. 空白行。
+557. showingAnswerを論理否定で反転し、問題と解答を切り替える。
+558. 非同期DB読込みなしで本文とスクロール位置を同時に切り替える旨のコメント。
+559. 切替後のshowingAnswerに従って問題文又は解答を表示する。
+560. 切替後の面に対応する保存済みスクロール位置をtargetに格納する。
+
+561. 新しい本文の高さを確定させた後に位置を復元する旨のコメント。
+562. 本文全体の高さから表示領域の高さを引き、0以上の最大スクロール量を求める。
+563. 保存位置と最大スクロール量の小さい方を実際のスクロール位置に設定する。
+564. 550行目から始まるtoggleSide関数の定義を終了する。
+565. 空白行。
+
+566. 保存済みの文字サイズを読み込むloadFontSize関数を定義する。
+567. localStorageに保存した文字サイズを取得して数値に変換する。
+568. 保存値が有限の数値で20から60の範囲内かを確認する。
+569. 条件を満たす文字サイズをfontSizeに代入する。
+570. 568行目から始まるif条件に対応する処理ブロックを終了する。
+
+571. HTMLルート要素のCSS変数--font-sizeにfontSizeの値をpx単位で設定する。
+572. 566行目から始まるloadFontSize関数の定義を終了する。
+573. 空白行。
+574. 文字サイズを指定量deltaだけ変更するchangeFont関数を定義する。
+575. 現在の文字サイズにdeltaを加え、20pxから60pxの範囲に収める。
+
+576. 変更した文字サイズをCSS変数に反映する。
+577. 変更した文字サイズをlocalStorageに文字列で保存する。
+578. 574行目から始まるchangeFont関数の定義を終了する。
+579. 空白行。
+580. 指定単語帳のCSVを取得してDBに取り込む非同期関数importCsvを定義する。
+
+581. BOOKSの中から指定されたbookKeyと一致する単語帳設定を取得する。
+582. 該当する単語帳設定がなければ終了する。
+583. tryブロックを開始し、以降の処理で発生する例外をcatchで処理できるようにする。
+584. CSV読込み中であることを単語帳名付きで表示する。
+585. CSVファイルのURLに現在時刻を付け、no-store指定で取得して応答をresponseに格納する。
+
+586. 旧ファイル名guide.csvにも対応する旨のコメント。
+587. 取得に失敗し、対象がその他の単語帳guideであるかを確認する。
+588. 旧ファイル名guide.csvで改めてCSVの取得を試みる。
+589. 587行目から始まるif条件に対応する処理ブロックを終了する。
+590. CSV取得が成功しなければHTTPステータスとファイル名を含む例外を発生させる。
+
+591. CSVの応答本文を文字列として取得し、parseCsvで行と列の配列に変換する。
+592. 不正なCSVで既存データを失わないよう全件検証後に更新する旨のコメント。
+593. 行がないか、先頭行の最初の5列を空白とBOM除去後に連結した値が所定の見出しと違うかを判定する。
+594. 見出しが不正なら5列形式を要求する例外を発生させる。
+595. 593行目から始まるif条件に対応する処理ブロックを終了する。
+
+596. 検証済みの問題を格納する空配列cardsを作る。
+597. 見出し行を飛ばし、CSVの2行目以降を順番に処理する。
+598. 現在処理している行の列配列をrowに格納する。
+599. 全列が空白ならcontinueでその行を飛ばす。
+600. 列数が5でなければCSV上の行番号を含む例外を発生させる。
+
+601. 全列を文字列化し前後の空白を除去して、問題・答え・出題回数・正解回数・重要フラグに分割代入する。
+602. 問題と答えの両方が空なら例外を発生させる。
+603. 回数が0以上の整数形式でない、又は重要フラグが0、1、9以外かを判定する。
+604. 不正な学習履歴についてCSV上の行番号と正しい形式を示す例外を発生させる。
+605. 603行目から始まるif条件に対応する処理ブロックを終了する。
+
+606. 出題回数と正解回数の文字列を数値に変換する。
+607. 回数が安全な整数でないか、正解回数が出題回数を超えているかを確認する。
+608. 回数が不正ならCSV上の行番号を含む例外を発生させる。
+609. 607行目から始まるif条件に対応する処理ブロックを終了する。
+610. 内部の管理IDは取込時に生成するのでCSVにID列は不要である旨のコメント。
+
+611. 既に追加した問題数に1を足し、文字列の内部IDを作る。
+612. 単語帳名と内部IDから管理キーを作り、bookとidを含む問題オブジェクトの追加を開始する。
+613. 問題・答え・学習履歴・数値化した重要フラグ・削除フラグfalseを設定してcardsに追加する。
+614. 597行目から始まるforループの処理ブロックを終了する。
+615. 有効な問題が0件なら例外を発生させ、既存データの変更を防ぐ。
+
+616. 指定単語帳の削除済みを含む全既存データを取得する。
+617. 既存データをCSVで置き換えることと未反映の学習履歴が失われることを確認する。
+618. 取込を承認しなければ中止メッセージを表示して終了する。
+619. 617行目から始まるif条件に対応する処理ブロックを終了する。
+620. 旧データ削除と新データ登録を同じIndexedDBトランザクションで行う旨のコメント。
+
+621. DB更新の完了又は失敗をPromiseで待つ処理を開始する。
+622. cardsストアを読み書きできるトランザクションを開始する。
+623. トランザクション内のオブジェクトストアを取得する。
+624. 既存の問題を管理キーで一つずつ物理削除する。
+625. 検証済みの新しい問題を一つずつDBへ登録する。
+
+626. トランザクションが完了したらresolveで成功を通知する。
+627. トランザクションエラー時にrejectで失敗を通知する。
+628. トランザクションが中断されたらエラー又は独自メッセージで失敗を通知する。
+629. 621行目から始まるPromiseの実行関数を終了する。
+630. 取り込んだ単語帳の以前の学習再開位置を消去する。
+
+631. ホーム画面の問題件数を更新する。
+632. 単語帳名と取込問題数を含む完了メッセージを表示する。
+633. tryブロックを終了し、発生した例外を受け取るcatchブロックを開始する。
+634. CSV取込エラーをコンソールに出力する。
+635. CSV取込の失敗理由をホーム画面に表示する。
+
+636. 633行目から始まる例外処理のcatchブロックを終了する。
+637. 580行目から始まるimportCsv関数の定義を終了する。
+638. 空白行。
+639. 保存済み出題率を復元するloadQuestionRate関数を定義する。
+640. localStorageから保存値を取得し数値に変換する。
+
+641. 保存値が整数かつ1から10の範囲内かを確認する条件演算子を開始する。
+642. 有効な値なら保存されていた出題率を採用する。
+643. 無効なら初期出題率DEFAULT_QUESTION_RATEを採用する。
+644. 空白行。
+645. 出題率選択欄のHTML要素を取得する。
+
+646. 選択欄が存在する場合は現在の出題率を文字列に変換して反映する。
+647. 639行目から始まるloadQuestionRate関数の定義を終了する。
+648. 空白行。
+649. 重要ボタンの見た目と状態を更新するupdateImportantButton関数を定義する。
+650. 重要ボタンのHTML要素を取得する。
+
+651. 重要ボタンが存在しなければ終了する。
+652. 空白行。
+653. 現在の問題が存在し重要フラグが1ならactiveをtrueにする。
+654. activeがtrueならactiveクラスを付け、falseなら外す。
+655. aria-pressed属性をtrue又はfalseの文字列で更新する。
+
+656. 649行目から始まるupdateImportantButton関数の定義を終了する。
+657. 空白行。
+658. カード内の重要マークを更新するupdateImportantIndicator関数を定義する。
+659. 重要マークのHTML要素を取得する。
+660. 重要マーク要素が存在しなければ終了する。
+
+661. 空白行。
+662. 現在の問題が存在し重要フラグが1かを真偽値に変換する。
+663. 重要問題であればマークを表示し、それ以外ならhiddenで非表示にする。
+664. 658行目から始まるupdateImportantIndicator関数の定義を終了する。
+665. 空白行。
+
+666. CSVの列名から該当する列位置を探すfindColumn関数を定義する。
+667. headerの各列名が候補配列namesに含まれる最初の添字を返し、なければ-1を返す。
+668. 666行目から始まるfindColumn関数の定義を終了する。
+669. 空白行。
+670. CSV文字列を行と列の配列に変換するparseCsv関数を定義する。
+
+671. 先頭文字がBOM（0xFEFF）ならsliceでその1文字を除去する。
+672. 空白行。
+673. 全CSV行を格納する空配列rowsを作る。
+674. 現在の行の列を格納する空配列rowを作る。
+675. 現在の列の文字を蓄積する変数fieldを空文字にする。
+
+676. 引用符で囲まれたフィールドの内部かを示すinQuotesをfalseにする。
+677. 空白行。
+678. CSV文字列を先頭から1文字ずつ読み取るループを開始する。
+679. 現在の1文字をchに格納する。
+680. 空白行。
+
+681. 現在引用符で囲まれたフィールドの内部かを判定する。
+682. 現在の文字が二重引用符かを判定する。
+683. 次の文字も二重引用符であるかを判定する。
+684. 連続する二つの引用符を一つの文字としてfieldに追加する。
+685. 次の引用符は処理済みなので添字を1増やして飛ばす。
+
+686. 直前の条件が成立しなかった場合に実行するelseブロックを開始する。
+687. 単独の閉じ引用符であれば引用符内部の状態をfalseにする。
+688. 686行目から始まる条件分岐のelseブロックを終了する。
+689. 直前の条件が成立しなかった場合に実行するelseブロックを開始する。
+690. 引用符内部の通常文字をfieldに追加する（カンマや改行も文字として扱う）。
+
+691. 689行目から始まる条件分岐のelseブロックを終了する。
+692. 直前の条件が成立しなかった場合に実行するelseブロックを開始する。
+693. 引用符の外側で現在の文字が二重引用符かを確認する。
+694. 引用符で囲まれたフィールドの開始としてinQuotesをtrueにする。
+695. 引用符の外側で現在の文字がカンマなら列の区切りとして処理する。
+
+696. 完成したfieldを現在行の列配列rowに追加する。
+697. 次の列を読み込むためfieldを空文字に戻す。
+698. 引用符の外側で現在の文字が改行LFなら行の区切りとして処理する。
+699. field末尾のCRを除去し、現在行の最後の列としてrowに追加する。
+700. 完成した行を全行配列rowsに追加する。
+
+701. 次の行のためrowを空配列に戻す。
+702. 次の列のためfieldを空文字に戻す。
+703. 直前の条件が成立しなかった場合に実行するelseブロックを開始する。
+704. 区切り文字以外の通常文字をfieldに追加する。
+705. 703行目から始まる条件分岐のelseブロックを終了する。
+
+706. 692行目から始まる条件分岐のelseブロックを終了する。
+707. 678行目から始まるforループの処理ブロックを終了する。
+708. 空白行。
+709. 文字列末尾に残っている最後の列をCR除去後にrowに追加する。
+710. 空文字以外の列が一つでもあれば最後の行をrowsに追加する。
+
+711. 空白行。
+712. CSVを解析した二次元配列rowsを返す。
+713. 670行目から始まるparseCsv関数の定義を終了する。
+714. 空白行。
+715. 指定管理キーの問題をDBから取得するgetCard関数を定義する。
+
+716. DB取得結果をPromiseとして返す処理を開始する。
+717. cardsストアの読取り専用トランザクションを開始する。
+718. オブジェクトストアから指定管理キーのレコードを取得する要求を出す。
+719. 取得に成功したら問題データを返し、該当レコードがなければnullを返す。
+720. 取得時のエラーをrejectで通知する。
+
+721. 716行目から始まるPromiseの実行関数を終了する。
+722. 715行目から始まるgetCard関数の定義を終了する。
+723. 空白行。
+724. 問題をDBに登録又は更新するputCard関数を定義する。
+725. 保存処理の結果をPromiseで返す。
+
+726. cardsストアに対する読み書きトランザクションを開始する。
+727. putで問題を管理キーに基づき新規登録又は上書きする。
+728. トランザクションが完了した時点でPromiseを成功させる。
+729. トランザクションエラーが起きたらPromiseを失敗させる。
+730. 725行目から始まるPromiseの実行関数を終了する。
+
+731. 724行目から始まるputCard関数の定義を終了する。
+732. 空白行。
+733. 指定された単語帳の全問題を取得するgetCardsByBook関数を定義する。
+734. DB検索結果をPromiseとして返す処理を開始する。
+735. cardsストアの読取り専用トランザクションを開始する。
+
+736. 単語帳識別名で検索するbookインデックスを取得する。
+737. getAllで指定bookKeyに一致する全レコードを取得する要求を出す。
+738. 取得成功時に問題一覧を返し、結果がなければ空配列を返す。
+739. 検索時のエラーをrejectで通知する。
+740. 734行目から始まるPromiseの実行関数を終了する。
+
+741. 733行目から始まるgetCardsByBook関数の定義を終了する。
+742. 空白行。
+743. 出題可能な問題だけを取得する非同期関数getActiveCardsを定義する。
+744. 指定単語帳の削除・出題停止を含む全問題を取得する。
+745. filterでdeletedが偽かつ重要フラグが9でない問題だけを抽出して返す。
+
+746. 743行目から始まるgetActiveCards関数の定義を終了する。
+747. 空白行。
+748. ホーム画面の問題件数を更新する非同期関数refreshHomeCountsを定義する。
+749. DB接続がまだ存在しなければ処理を終了する。
+750. 空白行。
+
+751. BOOKS配列から各単語帳を一つずつ取り出す。
+752. 現在の単語帳の出題可能な問題一覧を取得する。
+753. 単語帳の識別名を使って件数表示用HTML要素を取得する。
+754. 表示要素があれば出題可能な問題数に「問」を付けて表示する。
+755. 751行目から始まるforループの処理ブロックを終了する。
+
+756. 748行目から始まるrefreshHomeCounts関数の定義を終了する。
+757. 空白行。
+758. ホーム画面のメッセージを設定するsetHomeMessage関数を定義する。
+759. homeMessage要素のtextContentに指定文字列を設定する。
+760. 758行目から始まるsetHomeMessage関数の定義を終了する。
+
+761. 空白行。
+762. HTMLの特殊文字をエスケープするescapeHtml関数を定義する。
+763. 引数sを文字列化し、続くreplaceAllの連鎖で変換した結果を返す。
+764. &をHTMLエンティティ&amp;に変換する。
+765. 小なり記号をHTMLエンティティ&lt;に変換する。
+
+766. 大なり記号をHTMLエンティティ&gt;に変換する。
+767. 二重引用符をHTMLエンティティ&quot;に変換する。
+768. 一重引用符をHTMLエンティティ&#039;に変換して変換処理を終了する。
+769. 762行目から始まるescapeHtml関数の定義を終了する。
+770. 空白行。
+
+771. 空白行。
+772. 削除フラグのない端末内の問題だけをCSVに書き出す旨のコメント。
+773. CSV書出し用の画面操作を設定するsetupCsvExport関数を定義する。
+774. home-toolsクラスのHTML要素を取得する。
+775. CSVダウンロード用のbutton要素を新規作成する。
+
+776. 作成したボタンのidをcsvExportButtonに設定する。
+777. ボタンのtypeをbuttonに設定する。
+778. ボタンにsecondaryクラスを設定する。
+779. ボタンの表示文字を「CSVダウンロード」に設定する。
+780. home-tools要素の直後に作成したボタンを挿入する。
+
+781. ボタンを押すとCSV書出しダイアログをモーダル表示するよう登録する。
+782. CSV書出しの選択ボタンを配置する要素を取得する。
+783. BOOKS配列の各単語帳について選択ボタンを作る。
+784. 単語帳選択用button要素を新規作成する。
+785. 通常ボタンとしてtypeをbuttonに設定する。
+
+786. ボタンに単語帳の表示名とCSVファイル名を表示する。
+787. ボタンのクリック時に指定単語帳のexportCsv関数を実行するよう登録する。
+788. 作成した選択ボタンをダイアログの選択領域に追加する。
+789. 783行目から始まるforループの処理ブロックを終了する。
+790. 773行目から始まるsetupCsvExport関数の定義を終了する。
+
+791. 空白行。
+792. CSVの1セルを安全な文字列形式に整えるcsvCell関数を定義する。
+793. 改行やカンマや引用符を含む問題・答えをExcelで正しく開くためのコメント。
+794. null又はundefinedなら空文字を使い、それ以外は値を文字列化する。
+795. 内部の二重引用符を二つに置換し、全体を二重引用符で囲んでCSV用セルを返す。
+
+796. 792行目から始まるcsvCell関数の定義を終了する。
+797. 空白行。
+798. 指定単語帳をCSVに書き出す非同期関数exportCsvを定義する。
+799. BOOKSの中から指定されたbookKeyに一致する単語帳設定を探す。
+800. 対応する単語帳がなければ終了する。
+
+801. CSV書出しメッセージ用のHTML要素を取得する。
+802. CSVを作成中である旨を表示する。
+803. tryブロックを開始し、以降の処理で発生する例外をcatchで処理できるようにする。
+804. 指定単語帳の削除済みを含む全問題をDBから取得する。
+805. 問題が1件もなければ先にデータ取込を求める例外を発生させる。
+
+806. 削除フラグのない問題を抽出しCSV昇順に並べる（出題停止は含む）。
+807. 全問題数から書出し対象件数を引いて削除済み件数を算出する。
+808. 見出しと各問題の5列をcsvCellで整形してカンマで連結し、CSV行の配列を作る。
+809. Excelで日本語を読み込みやすくするためBOM付きUTF-8にする旨のコメント。
+810. BOMとCRLFで連結したCSV本文をUTF-8のCSV形式のBlobにまとめる。
+
+811. Blobを一時的に参照するためのオブジェクトURLを生成する。
+812. ダウンロードに使用するa要素を新規作成する。
+813. リンクのhrefに生成したオブジェクトURLを設定する。
+814. download属性に元のCSVファイル名を設定する。
+815. 作成したリンクをHTMLのbody末尾に追加する。
+
+816. JavaScriptでリンクをクリックし、CSVダウンロードを開始する。
+817. ダウンロード用リンクをHTMLから除去する。
+818. 60秒後にオブジェクトURLを解放し不要なメモリ使用を防ぐ。
+819. 書出し件数、出題停止を含む件数、除外した削除済み件数をメッセージとして表示する。
+820. tryブロックを終了し、発生した例外を受け取るcatchブロックを開始する。
+
+821. CSV書出しエラーをコンソールに出力する。
+822. CSV書出しに失敗した理由を画面に表示する。
+823. 820行目から始まる例外処理のcatchブロックを終了する。
+824. 798行目から始まるexportCsv関数の定義を終了する。
+",0,0,0
+"001. <!doctype html>
+002. <html lang=""ja"">
+003. <head>
+004.   <meta charset=""utf-8"">
+005.   <meta name=""viewport"" content=""width=device-width, initial-scale=1, viewport-fit=cover"">
+
+006.   <meta name=""apple-mobile-web-app-capable"" content=""yes"">
+007.   <meta name=""theme-color"" content=""#ffffff"">
+008.   <title>単語帳</title>
+009.   <!-- 起動するたびにCSSを新しいURLで取得する（古いキャッシュを回避） -->
+010.   <script>
+
+011.     (function () {
+012.       const css = document.createElement('link');
+013.       css.rel = 'stylesheet';
+014.       css.href = 'style.css?v=' + Date.now();
+015.       document.head.appendChild(css);
+
+016.     })();
+017.   </script>
+018.   <style>
+019.     #studyScreen.active { grid-template-rows: 25px minmax(0, 1fr) 63px !important; }
+020.     #studyScreen .action-bar { grid-template-columns: repeat(6, minmax(0, 1fr)); height: 63px !important; min-height: 63px !important; }
+
+021.     #studyScreen .action-bar > .icon-button { height: 63px !important; min-height: 63px !important; }
+022.     @media (max-width: 420px) {
+023.       #studyScreen.active { grid-template-rows: 25px minmax(0, 1fr) 60px !important; }
+024.       #studyScreen .action-bar, #studyScreen .action-bar > .icon-button { height: 60px !important; min-height: 60px !important; }
+025.     }
+
+026.   </style>
+027. </head>
+028. <body>
+029.   <main id=""app"">
+030.     <section id=""homeScreen"" class=""screen active"">
+
+031.       <div id=""bookButtons"" class=""book-buttons"">
+032.         <button type=""button"" class=""book-button"" data-book=""english""><span class=""book-label"">英語</span><small id=""count-english"">読込中</small></button>
+033.         <button type=""button"" class=""book-button"" data-book=""infotech""><span class=""book-label"">情報</span><small id=""count-infotech"">読込中</small></button>
+034.         <button type=""button"" class=""book-button"" data-book=""guide""><span class=""book-label"">その他</span><small id=""count-guide"">読込中</small></button>
+035.       </div>
+
+036.       <div class=""mode-buttons"" role=""group"" aria-label=""出題モード"">
+037.         <button type=""button"" data-mode=""forward"" aria-pressed=""false"">昇順</button>
+038.         <button type=""button"" data-mode=""reverse"" aria-pressed=""false"">降順</button>
+039.         <button type=""button"" data-mode=""random"" aria-pressed=""true"">ランダム</button>
+040.       </div>
+
+041.       <div class=""rate-setting"">
+042.         <div class=""setting-item"">
+043.           <label for=""questionRateSelect"">出題率</label>
+044.           <select id=""questionRateSelect"" aria-label=""出題率"">
+045.             <option value=""1"">1</option><option value=""2"">2</option><option value=""3"">3</option>
+
+046.             <option value=""4"">4</option><option value=""5"" selected>5</option><option value=""6"">6</option>
+047.             <option value=""7"">7</option><option value=""8"">8</option><option value=""9"">9</option><option value=""10"">10</option>
+048.           </select>
+049.         </div>
+050.       </div>
+
+051.       <div class=""home-tools"">
+052.         <button id=""importButton"" class=""secondary"">データ取込</button>
+053.         <button id=""refreshButton"" class=""secondary"" type=""button"">画面更新 \u21bb</button>
+054.       </div>
+055.       <div id=""homeMessage"" class=""message"" role=""status"">アプリを読み込んでいます…</div>
+
+056.     </section>
+057.     <section id=""studyScreen"" class=""screen"">
+058.       <header class=""study-header"">
+059.         <div class=""study-status"">
+060.           <span id=""importantIndicator"" class=""important-indicator"" aria-label=""重要問題"" hidden>\u269b\ufe0f</span>
+
+061.           <div id=""progressText"" class=""progress"">0 / 0</div>
+062.         </div>
+063.         <div class=""study-font-controls"" aria-label=""問題番号と文字サイズ変更"">
+064.           <button id=""jumpButton"" type=""button"" aria-label=""問題番号を指定"" disabled>番号</button>
+065.           <button id=""fontDownButton"" type=""button"" aria-label=""文字を小さく"">－</button>
+
+066.           <button id=""fontUpButton"" type=""button"" aria-label=""文字を大きく"">＋</button>
+067.         </div>
+068.       </header>
+069.       <div id=""card"" class=""card"" tabindex=""0"" aria-label=""タップで問題と答えを切り替え、右スワイプで次の問題、左スワイプで前の問題、長押しで文字を選択してコピー"">
+070.         <div id=""cardText"" class=""card-text""></div>
+
+071.       </div>
+072.       <nav class=""action-bar"">
+073.         <button id=""topButton"" class=""icon-button"" aria-label=""ホームに戻る""><span class=""icon home-icon"">\U0001f51d</span></button>
+074.         <button id=""deleteButton"" class=""icon-button"" aria-label=""この問題を削除""><span class=""icon"">\U0001f5d1\ufe0f</span></button>
+075.         <button id=""stopButton"" class=""icon-button"" aria-label=""出題停止"" title=""出題停止""><span class=""icon"">\u26d4</span></button>
+
+076.         <button id=""importantButton"" class=""icon-button important"" aria-label=""重要問題""><span class=""icon"">\u269b\ufe0f</span></button>
+077.         <button id=""wrongButton"" class=""icon-button wrong"" aria-label=""不正解""><span class=""icon"">\u274e</span></button>
+078.         <button id=""correctButton"" class=""icon-button correct"" aria-label=""正解""><span class=""icon"">\u2705</span></button>
+079.       </nav>
+080.     </section>
+
+081.   </main>
+082.   <dialog id=""stopDialog"" aria-labelledby=""stopQuestion"">
+083.     <form method=""dialog"">
+084.       <p id=""stopQuestion"">この問題の出題を停止しますか？</p>
+085.       <div class=""stop-actions"">
+
+086.         <button value=""cancel"" autofocus>キャンセル</button>
+087.         <button value=""stop"">OK</button>
+088.       </div>
+089.     </form>
+090.   </dialog>
+
+091.   <dialog id=""jumpDialog"" aria-labelledby=""jumpTitle"">
+092.     <form id=""jumpForm"" method=""dialog"">
+093.       <h2 id=""jumpTitle"">問題番号を指定</h2>
+094.       <label for=""jumpNumber"" id=""jumpRange"">問題番号</label>
+095.       <input id=""jumpNumber"" type=""text"" inputmode=""none"" readonly aria-label=""入力した問題番号"">
+
+096.       <div id=""jumpKeypad"" role=""group"" aria-label=""数字入力"">
+097.         <button type=""button"" data-key=""1"">1</button>
+098.         <button type=""button"" data-key=""2"">2</button>
+099.         <button type=""button"" data-key=""3"">3</button>
+100.         <button type=""button"" data-key=""4"">4</button>
+
+101.         <button type=""button"" data-key=""5"">5</button>
+102.         <button type=""button"" data-key=""6"">6</button>
+103.         <button type=""button"" data-key=""7"">7</button>
+104.         <button type=""button"" data-key=""8"">8</button>
+105.         <button type=""button"" data-key=""9"">9</button>
+
+106.         <button type=""button"" data-key=""clear"">クリア</button>
+107.         <button type=""button"" data-key=""0"">0</button>
+108.         <button type=""button"" data-key=""back"">\u232b</button>
+109.       </div>
+110.       <p id=""jumpError"" role=""alert""></p>
+
+111.       <button type=""submit"" id=""jumpConfirm"">移動して閉じる</button>
+112.       <button type=""button"" id=""jumpCancel"" class=""secondary"">キャンセル</button>
+113.     </form>
+114.   </dialog>
+115.   <dialog id=""importDialog"">
+
+116.     <form method=""dialog"">
+117.       <h2>データ取込</h2>
+118.       <p>GitHub上の5列CSVを読み込み、選んだ単語帳のデータをすべて入れ替えます。学習履歴もCSVから復元します。</p>
+119.       <div id=""importChoices"" class=""dialog-buttons""></div>
+120.       <button value=""cancel"" class=""secondary"">キャンセル</button>
+
+121.     </form>
+122.   </dialog>
+123.   <dialog id=""csvExportDialog"">
+124.     <div>
+125.       <h2>CSVダウンロード</h2>
+
+126.       <p>このスマホに取り込んだ問題から、削除済みの問題を除いてCSVを保存します。出題停止の問題（重要フラグ9）は残します。GitHubへのアップロードは後で手動で行ってください。</p>
+127.       <div id=""csvExportChoices"" class=""dialog-buttons""></div>
+128.       <p id=""csvExportMessage"" role=""status"" aria-live=""polite""></p>
+129.       <button type=""button"" class=""secondary"" onclick=""document.getElementById('csvExportDialog').close()"">閉じる</button>
+130.     </div>
+
+131.   </dialog>
+132.   <!-- JavaScriptも起動ごとに新しいURLで読み込む。DOMContentLoaded後でも初期化可能。 -->
+133.   <script>
+134.     (function () {
+135.       const script = document.createElement('script');
+
+136.       script.src = 'app.js?v=' + Date.now();
+137.       script.onerror = function () {
+138.         document.getElementById('homeMessage').textContent =
+139.           'アプリの読み込みに失敗しました。通信状態を確認して再度開いてください。';
+140.       };
+
+141.       document.getElementById('refreshButton').addEventListener('click', function () {
+142.         if (typeof refreshAppFromServer !== 'function') {
+143.           const url = new URL(location.href);
+144.           url.searchParams.set('refresh', Date.now());
+145.           location.replace(url.href);
+
+146.         }
+147.       });
+148.       document.body.appendChild(script);
+149.     })();
+150.   </script>
+
+151. </body>
+152. </html>
+","001. HTML5の文書であることを宣言し、ブラウザに標準モードでページを解釈させる。
+002. HTML文書の開始を示し、lang=""ja""でページの主な言語を日本語に設定する。
+003. head要素を開始する。文字コードやページ名、CSSなどの設定情報を記述する領域である。
+004. HTML文書の文字コードをUTF-8に指定し、日本語などが正しく表示されるようにする。
+005. 画面幅を端末の幅に合わせ、初期拡大率を1倍にし、viewport-fit=coverで画面全体を利用できるようにする。
+
+006. iPhoneなどでホーム画面から起動した際、Webアプリを独立したアプリのように表示できるよう指定する。
+007. 対応ブラウザのツールバーなどに使用するテーマ色を白（#ffffff）に指定する。
+008. ページのタイトルを「単語帳」に設定する。ブラウザのタブなどに表示される。
+009. 起動するたびにCSSの取得URLを変えて古いキャッシュの使用を避けるという、開発者向けのコメントを書く。
+010. HTML内にJavaScriptを直接記述するscript要素を開始する。
+
+011. 無名関数の定義を開始する。16行目で直ちに実行することで、この処理の変数を関数内に限定する。
+012. document.createElementでlink要素を新規作成し、その要素を定数cssに格納する。
+013. link要素のrel属性にstylesheetを設定し、外部CSSファイルを読み込むための要素にする。
+014. cssのhref属性にstyle.css?v=と現在時刻（ミリ秒）を連結したURLを設定し、古いキャッシュの再利用を避ける。
+015. document.head.appendChildで作成したlink要素をheadの末尾に追加し、ブラウザにCSSを読み込ませる。
+
+016. 11行目の無名関数の定義を閉じ、末尾の()で直ちに実行する。
+017. 10行目から始まったJavaScriptの記述を終了する。
+018. HTML内にCSSを直接記述するstyle要素を開始する。
+019. activeクラスを持つstudyScreenのグリッドを上段25px、中央は残りの高さ、下段63pxに設定し、!importantで通常の指定より優先する。
+020. 学習画面のaction-barを均等な6列のグリッドに設定し、高さと最小高さを63pxに指定する。
+
+021. action-bar直下のicon-buttonの高さと最小高さを63pxに設定し、下部の操作ボタンの高さをそろえる。
+022. 画面の表示領域の幅が420px以下の場合にだけ適用するCSSのメディアクエリを開始する。
+023. 幅420px以下では学習画面の上段を25px、中央を残りの高さ、下段を60pxに設定する。
+024. 幅420px以下ではaction-barとその直下のicon-buttonの高さ及び最小高さを60pxに変更する。
+025. 22行目で開始したメディアクエリの適用範囲を閉じる。
+
+026. 18行目から始まったCSSの記述を終了する。
+027. 3行目で開始したhead要素を閉じ、ページの設定情報の記述を終了する。
+028. ブラウザに表示するページ本体を記述するbody要素を開始する。
+029. アプリの主要な画面をまとめるmain要素を作り、JavaScriptやCSSから参照できるようidをappにする。
+030. ホーム画面のsection要素を作成し、idをhomeScreen、classをscreen activeにして初期表示の対象とする。
+
+031. 単語帳の種類を選択するボタンをまとめるdiv要素を作り、idとCSS用のclassを指定する。
+032. 英語ボタンを作り、data-bookにenglishを設定する。spanに「英語」、smallに読込中の表示を入れ、count-englishで件数表示を参照できるようにする。
+033. 情報ボタンを作り、data-bookにinfotechを設定する。count-infotechというsmall要素に初期表示として「読込中」を入れる。
+034. その他ボタンを作り、data-bookにguideを設定する。count-guideというsmall要素に初期表示として「読込中」を入れる。
+035. 31行目で開始した単語帳選択ボタンのグループを閉じる。
+
+036. 出題モードのボタンをまとめるdivを作り、role=""group""とaria-labelで支援技術に「出題モード」のグループと伝える。
+037. 昇順ボタンを作り、data-modeにforwardを設定する。aria-pressed=falseで初期状態は未選択であることを示す。
+038. 降順ボタンを作り、data-modeにreverseを設定する。aria-pressed=falseで初期状態は未選択であることを示す。
+039. ランダムボタンを作り、data-modeにrandomを設定する。aria-pressed=trueで初期状態は選択済みであることを示す。
+040. 36行目で開始した出題モードのボタングループを閉じる。
+
+041. 出題率の設定欄全体をまとめるdiv要素を作り、classにrate-settingを指定する。
+042. 出題率のラベルと選択欄をまとめるdiv要素を作り、classにsetting-itemを指定する。
+043. 「出題率」というラベルを作り、for属性で44行目のquestionRateSelectと関連付ける。
+044. 出題率を選択するプルダウンメニューを作り、idをquestionRateSelect、支援技術向けの名前を「出題率」にする。
+045. プルダウンメニューの選択肢として1、2、3を追加し、それぞれのvalue属性に対応する値を設定する。
+
+046. 選択肢4、5、6を追加し、5にselected属性を付けてHTML上の初期選択値を5にする。
+047. 選択肢7、8、9、10を追加し、出題率として1から10まで選べるようにする。
+048. 44行目で開始したselect要素を閉じ、出題率の選択肢の定義を終了する。
+049. 42行目で開始した設定項目用のdivを閉じる。
+050. 41行目で開始した出題率設定欄全体のdivを閉じる。
+
+051. ホーム画面の補助操作ボタンをまとめるdivを作り、classにhome-toolsを設定する。
+052. データ取込ボタンを作り、idをimportButtonとしてJavaScriptから識別できるようにし、secondaryクラスで外観を指定する。
+053. 画面更新ボタンを作り、idをrefreshButtonに設定する。type=buttonによりフォーム送信を行わない通常のボタンにする。
+054. 51行目で開始した補助操作ボタンのグループを閉じる。
+055. homeMessageというメッセージ表示欄を作り、初期表示を「アプリを読み込んでいます…」とする。role=statusで状態通知用と示す。
+
+056. 30行目で開始したホーム画面のsection要素を閉じる。
+057. 学習画面のsection要素を作り、idをstudyScreen、classをscreenにする。初期状態ではactiveクラスを付けない。
+058. 学習画面の上部に配置するヘッダーを作り、classにstudy-headerを設定する。
+059. 重要問題の表示と進捗表示をまとめるdivを作り、classにstudy-statusを設定する。
+060. 重要問題を示すアイコン用のspanを作り、idをimportantIndicatorにする。hidden属性により初期状態では非表示にする。
+
+061. 現在の問題番号と全問題数などを表示するprogressTextというdivを作り、初期表示を0 / 0にする。
+062. 59行目で開始した学習状況表示用のdivを閉じる。
+063. 問題番号の指定と文字サイズ変更のボタンをまとめるdivを作り、classと支援技術向けの説明を設定する。
+064. 問題番号を指定する「番号」ボタンを作り、idをjumpButtonにする。disabled属性で初期状態は操作できないようにする。
+065. 文字を小さくするマイナスボタンを作り、idをfontDownButtonにしてJavaScriptから参照できるようにする。
+
+066. 文字を大きくするプラスボタンを作り、idをfontUpButtonにしてJavaScriptから参照できるようにする。
+067. 63行目で開始した問題番号と文字サイズ操作用のdivを閉じる。
+068. 58行目で開始した学習画面上部のheader要素を閉じる。
+069. 問題と答えを表示するカード領域を作る。tabindex=0でキーボードフォーカスを可能にし、aria-labelにタップ・左右スワイプ・長押しの操作説明を設定する。
+070. 問題文や解答文を実際に表示するcardTextという空のdivを作り、JavaScriptから内容を書き込めるようにする。
+
+071. 69行目で開始したカード領域のdivを閉じる。
+072. 学習画面下部の6個の操作ボタンをまとめるnav要素を作り、classをaction-barにする。
+073. ホームに戻るボタンを作り、idをtopButtonに設定する。内部のspanで上部に戻ることを示すアイコンを表示する。
+074. 問題を削除するボタンを作り、idをdeleteButtonに設定し、ゴミ箱アイコンを表示する。実際の削除処理はJavaScript側で行う。
+075. 出題停止ボタンを作り、idをstopButtonに設定する。aria-labelとtitleに「出題停止」を指定し、禁止マークを表示する。
+
+076. 重要問題に設定するためのボタンを作り、idをimportantButtonにする。importantクラスと重要問題のアイコンを指定する。
+077. 不正解を記録するためのボタンを作り、idをwrongButtonに設定し、バツ印のアイコンを表示する。
+078. 正解を記録するためのボタンを作り、idをcorrectButtonに設定し、チェックマークのアイコンを表示する。
+079. 72行目で開始した学習画面下部の操作バーのnav要素を閉じる。
+080. 57行目で開始した学習画面のsection要素を閉じる。
+
+081. 29行目で開始したアプリの主要領域のmain要素を閉じる。
+082. 出題停止の確認ダイアログを作り、idをstopDialogにする。aria-labelledbyで84行目の確認文をダイアログの名前にする。
+083. 確認ダイアログ内にform要素を作り、method=dialogでフォーム送信時に通信せずダイアログを閉じるようにする。
+084. 出題停止の確認文をp要素で表示し、idをstopQuestionにして82行目から参照できるようにする。
+085. キャンセルとOKのボタンをまとめるdiv要素を作り、classにstop-actionsを指定する。
+
+086. キャンセルボタンを作り、valueをcancelにする。autofocusでダイアログを開いたときの初期フォーカス先に指定する。
+087. OKボタンを作り、valueをstopにする。フォーム送信時のダイアログの戻り値でキャンセルと区別できるようにする。
+088. 85行目で開始した確認操作ボタンのグループを閉じる。
+089. 83行目で開始した出題停止確認用のform要素を閉じる。
+090. 82行目で開始した出題停止確認ダイアログを閉じる。
+
+091. 問題番号指定ダイアログを作り、idをjumpDialogにし、aria-labelledbyで93行目の見出しを名前として関連付ける。
+092. 番号指定用のフォームを作り、idをjumpFormにする。method=dialogにより通常の送信ではダイアログを閉じる。
+093. 「問題番号を指定」という見出しを作り、idをjumpTitleにしてダイアログの名前として参照できるようにする。
+094. 入力欄のラベルを「問題番号」にし、for=jumpNumberで95行目の入力欄に関連付ける。id=jumpRangeで表示内容を参照できる。
+095. 問題番号を表示するテキスト入力欄を作る。inputmode=noneで端末のキーボードを抑制し、readonlyで直接入力を禁止する。
+
+096. 専用の数字入力ボタンをまとめるdivを作り、idをjumpKeypad、支援技術向けの名前を「数字入力」に設定する。
+097. 数字1のボタンを作り、data-keyに1を設定する。JavaScriptが押された数字を識別し、問題番号の入力に利用できるようにする。
+098. 数字2のボタンを作り、data-keyに2を設定する。JavaScriptが押された数字を識別し、問題番号の入力に利用できるようにする。
+099. 数字3のボタンを作り、data-keyに3を設定する。JavaScriptが押された数字を識別し、問題番号の入力に利用できるようにする。
+100. 数字4のボタンを作り、data-keyに4を設定する。JavaScriptが押された数字を識別し、問題番号の入力に利用できるようにする。
+
+101. 数字5のボタンを作り、data-keyに5を設定する。JavaScriptが押された数字を識別し、問題番号の入力に利用できるようにする。
+102. 数字6のボタンを作り、data-keyに6を設定する。JavaScriptが押された数字を識別し、問題番号の入力に利用できるようにする。
+103. 数字7のボタンを作り、data-keyに7を設定する。JavaScriptが押された数字を識別し、問題番号の入力に利用できるようにする。
+104. 数字8のボタンを作り、data-keyに8を設定する。JavaScriptが押された数字を識別し、問題番号の入力に利用できるようにする。
+105. 数字9のボタンを作り、data-keyに9を設定する。JavaScriptが押された数字を識別し、問題番号の入力に利用できるようにする。
+
+106. クリアボタンを作り、data-keyにclearを設定する。入力中の番号を消去する操作としてJavaScriptから識別できるようにする。
+107. 数字0のボタンを作り、data-keyに0を設定する。JavaScriptが数字0の入力を識別できるようにする。
+108. 1文字削除用のボタンを作り、data-keyにbackを設定する。入力した番号の末尾を消す操作として識別できるようにする。
+109. 96行目で開始した数字入力用のボタングループを閉じる。
+110. 番号入力時のエラーを表示する空のp要素を作り、idをjumpErrorにする。role=alertで支援技術にもエラーを通知できるようにする。
+
+111. 「移動して閉じる」ボタンを作り、idをjumpConfirmにする。type=submitで番号指定フォームの送信を起こす。
+112. キャンセルボタンを作り、idをjumpCancelにする。type=buttonなのでフォーム送信は行わず、閉じる処理はJavaScript側に委ねる。
+113. 92行目で開始した問題番号指定用のform要素を閉じる。
+114. 91行目で開始した問題番号指定ダイアログを閉じる。
+115. CSVデータ取込用のダイアログを作り、idをimportDialogに設定する。
+
+116. データ取込ダイアログ内にform要素を作り、method=dialogで通常の送信時にダイアログを閉じるようにする。
+117. ダイアログ内に「データ取込」という見出しを表示する。
+118. GitHub上の5列のCSVから選択した単語帳のデータと学習履歴を復元し、既存データを入れ替えることを利用者に説明する。
+119. 取込対象の単語帳を選ぶボタンの配置場所として、importChoicesという空のdivを作る。
+120. キャンセルボタンを作り、valueにcancelを設定する。フォーム送信時にダイアログを閉じるためのボタンである。
+
+121. 116行目で開始したデータ取込用のform要素を閉じる。
+122. 115行目で開始したデータ取込ダイアログを閉じる。
+123. CSVダウンロード用のダイアログを作成し、idをcsvExportDialogにする。
+124. CSVダウンロードダイアログの見出し、説明文、操作ボタンなどをまとめるdivを開始する。
+125. ダイアログに「CSVダウンロード」という見出しを表示する。
+
+126. 削除済み問題はCSVに含めず、出題停止（重要フラグ9）の問題は残すこと、GitHubへのアップロードは手動で行うことを説明する。
+127. CSVの出力対象を選ぶボタンの配置場所として、csvExportChoicesという空のdivを作る。
+128. CSV出力の結果などを表示する空のp要素を作り、role=statusとaria-live=politeで支援技術に状態の変化を穏やかに通知する。
+129. 「閉じる」ボタンを作り、onclickでcsvExportDialogをidから取得し、close()メソッドを実行してダイアログを閉じる。
+130. 124行目で開始したCSVダウンロードダイアログ内部のdivを閉じる。
+
+131. 123行目で開始したCSVダウンロードダイアログを閉じる。
+132. JavaScriptも起動ごとに異なるURLで読み込むことと、DOMContentLoadedイベントの後でも初期化可能であることをコメントで説明する。
+133. HTML内にJavaScriptを直接記述するscript要素を開始する。
+134. 無名関数の定義を開始する。149行目で直ちに実行することで変数の有効範囲を関数内に限定する。
+135. document.createElementでscript要素を新規作成し、その要素を定数scriptに格納する。
+
+136. scriptのsrc属性にapp.js?v=と現在時刻（ミリ秒）を連結したURLを設定し、古いJavaScriptのキャッシュの再利用を避ける。
+137. script要素のonerrorに無名関数を設定し、app.jsの読み込みに失敗した際に行う処理の定義を開始する。
+138. getElementByIdでhomeMessage要素を取得し、textContentプロパティに次の行の文字列を代入する処理を開始する。
+139. 読み込み失敗と通信状態の確認を促す日本語の文字列をhomeMessageのtextContentに代入して画面に表示する。
+140. 137行目で開始した読み込みエラー時の関数定義とonerrorへの代入を終了する。
+
+141. refreshButtonをidで取得し、addEventListenerでクリック時に実行する無名関数を登録する。
+142. typeofでrefreshAppFromServerの型を確認し、functionでなければ代替のページ更新処理を実行するif文を開始する。
+143. location.hrefで現在のページURLを取得し、new URLで操作可能なURLオブジェクトを作って定数urlに格納する。
+144. url.searchParams.setでrefreshというクエリパラメータに現在時刻を設定し、更新用の異なるURLを作る。
+145. location.replaceに変更後のURLを渡し、現在の履歴項目を置き換えてページを読み込み直す。
+
+146. 142行目で開始したif文の条件成立時の処理ブロックを閉じる。
+147. 141行目で開始したクリック時の無名関数の定義とaddEventListenerの呼び出しを終了する。
+148. document.body.appendChildで135行目のscript要素をbodyに追加し、app.jsの読み込みと実行を開始させる。
+149. 134行目で開始した無名関数の定義を閉じ、末尾の()で直ちに実行する。
+150. 133行目で開始したJavaScriptの記述を終了する。
+
+151. 28行目で開始したページ本体のbody要素を閉じる。
+152. 2行目で開始したhtml要素を閉じ、HTML文書全体の記述を終了する。
+",0,0,0
+"001. /* 単語帳 CSS 整理版 2026-11-03（等幅フォント対応）
+002.    問題と答え: 縦向き左右6px／横向き左右3px（画面全体の左右余白0px）、行間1.35
+003.    同じ指定を後ろで上書きする旧ルールは削除済み */
+004. :root { --font-size: 34px; }
+005. * { box-sizing: border-box; }
+
+006. html, body {
+007.   margin: 0;
+008.   width: 100%; height: 100%; overflow: hidden;
+009.   background: #fff; color: #111;
+010.   font-family: -apple-system, BlinkMacSystemFont, ""Hiragino Sans"", ""Yu Gothic"", sans-serif;
+
+011.   -webkit-text-size-adjust: 100%;
+012. }
+013. button {
+014.   font: inherit; color: inherit; background: #fff;
+015.   border: 1.5px solid #222; border-radius: 12px;
+
+016.   cursor: pointer; -webkit-tap-highlight-color: transparent;
+017. }
+018. button:active { transform: scale(.985); }
+019. #app { width: 100%; height: 100%; }
+020. .screen { display: none; }
+
+021. .screen.active { display: flex; }
+022. 
+023. /* トップ画面 */
+024. #homeScreen.active {
+025.   width: min(100%, 680px); height: 100%; margin: 0 auto;
+
+026.   /* iPhoneの上部セーフエリアからさらに16px離す */
+027.   padding: 22px 10px 6px;
+028.   padding: calc(max(6px, env(safe-area-inset-top)) + 16px) 10px max(6px, env(safe-area-inset-bottom));
+029.   flex-direction: column; overflow-y: auto; -webkit-overflow-scrolling: touch;
+030. }
+
+031. .book-buttons {
+032.   display: grid; gap: 5px; width: min(100%, 420px); margin: 0 auto;
+033. }
+034. .book-button { display: flex; align-items: center; justify-content: center; gap: 12px; min-height: 57px; padding: 3px 8px; font-size: 18px; font-weight: 700; border-radius: 8px; }
+035. .book-button small {
+
+036.   display: inline; margin: 0; font-size: 14px; font-weight: 400; white-space: nowrap;
+037. }
+038. .rate-setting {
+039.   display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+040.   gap: 12px 18px; width: min(100%, 420px); margin: 6px auto 0; font-size: 18px;
+
+041. }
+042. .setting-item { display: flex; align-items: center; gap: 8px; }
+043. .setting-item label { white-space: nowrap; }
+044. .rate-setting select {
+045.   min-width: 82px; height: 32px; padding: 0 12px;
+
+046.   border: 1.5px solid #222; border-radius: 10px;
+047.   background: #fff; color: #111; font: inherit; text-align: center;
+048. }
+049. .home-tools {
+050.   display: grid; grid-template-columns: 1fr; gap: 5px;
+
+051.   width: min(100%, 420px); margin: 6px auto 0;
+052. }
+053. .home-tools button { min-height: 54px; padding: 3px 8px; font-size: 16px; border-radius: 8px; }
+054. .secondary { background: #f5f5f5; }
+055. .danger-outline { border-style: dashed; }
+
+056. .message { min-height: 0; margin-top: 5px; text-align: center; font-size: 14px; }
+057. #csvExportButton {
+058.   display: block; width: min(100%, 420px); margin: 5px auto 0; min-height: 54px; padding: 3px 8px; font-size: 16px; border-radius: 8px;
+059. }
+060. 
+
+061. /* 学習画面: 上部の状態表示、中央の問題、下部6ボタン */
+062. #studyScreen.active {
+063.   position: fixed; inset: 0; display: grid;
+064.   width: 100%; height: 100dvh; overflow: hidden; background: #fff;
+065.   padding: 0;
+
+066.   --card-side-padding: 6px;
+067.   grid-template-rows: 25px minmax(0, 1fr) 63px;
+068. }
+069. .study-header {
+070.   grid-row: 1; width: min(100%, 680px); height: 25px; min-height: 25px;
+
+071.   margin: 0 auto; display: flex; align-items: center;
+072.   justify-content: space-between; gap: 8px; background: #fff; z-index: 20;
+073. }
+074. .study-status { min-width: 0; display: flex; align-items: center; gap: 5px; padding-left: 16px; }
+075. .progress {
+
+076.   min-width: 0; margin: 0; font-size: 12px; line-height: 25px;
+077.   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+078. }
+079. .important-indicator { flex: 0 0 auto; font-size: 13px; line-height: 1; }
+080. .important-indicator[hidden] { display: none !important; }
+
+081. .study-font-controls {
+082.   flex: 0 0 auto; display: flex; align-items: center; gap: 4px;
+083. }
+084. .study-font-controls button {
+085.   width: 27px; height: 23px; padding: 0;
+
+086.   font-size: 15px; line-height: 1; border-radius: 5px;
+087. }
+088. 
+089. /* 本文の左右余白は変数で管理（縦6px／横3px） */
+090. #studyScreen .card {
+
+091.   grid-row: 2; width: min(100%, 680px); min-height: 0;
+092.   margin: 0 auto; padding: 8px var(--card-side-padding);
+093.   border: none; border-top: 1.5px solid #222; border-radius: 0;
+094.   overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch;
+095.   touch-action: pan-y; position: relative; overflow-anchor: none; scroll-behavior: auto;
+
+096.   display: flex; flex-direction: column; justify-content: flex-start; align-items: stretch;
+097.   user-select: text; -webkit-user-select: text; background: #fff;
+098. }
+099. .card-text {
+100.   width: 100%; margin: 0; align-self: stretch; flex-shrink: 0;
+
+101.   font-size: var(--font-size); font-weight: 600;
+102.   font-family: ui-monospace, ""SFMono-Regular"", Menlo, Consolas, monospace;
+103.   line-height: 1.35; white-space: pre-wrap; overflow-wrap: anywhere;
+104.   text-align: left;
+105.   user-select: text; -webkit-user-select: text;
+
+106.   -webkit-touch-callout: default;
+107. }
+108. .hint { display: none; }
+109. .action-bar {
+110.   grid-row: 3; width: min(100%, 680px); height: 63px; min-height: 63px;
+
+111.   margin: 0 auto; padding: 0; align-self: end;
+112.   display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px;
+113.   background: #fff; z-index: 20;
+114. }
+115. .icon-button { min-width: 0; height: 63px; min-height: 63px; padding: 2px; }
+
+116. .icon { display: block; font-size: 30px; line-height: 1; }
+117. #topButton .home-icon { font-size: 32px; }
+118. .important .icon, .correct .icon, .wrong .icon { font-size: 30px; }
+119. #importantButton.active { border-width: 3px; background: #f3ecff; }
+120. 
+
+121. /* ダイアログ */
+122. dialog {
+123.   width: min(calc(100% - 28px), 430px);
+124.   border: 1.5px solid #222; border-radius: 14px; padding: 22px;
+125. }
+
+126. dialog::backdrop { background: rgba(0, 0, 0, .25); }
+127. dialog h2 { margin-top: 0; }
+128. dialog p { line-height: 1.55; font-size: 14px; }
+129. .dialog-buttons { display: grid; gap: 10px; margin: 16px 0; }
+130. .dialog-buttons button, dialog > form > button {
+
+131.   width: 100%; min-height: 50px; margin-top: 8px;
+132. }
+133. .danger { border-width: 2px; }
+134. #csvExportDialog { max-height: 90dvh; overflow-y: auto; }
+135. #csvExportDialog > div > button { width: 100%; min-height: 50px; }
+
+136. #csvExportMessage { font-size: 14px; white-space: pre-wrap; }
+137. 
+138. @media (max-width: 420px) {
+139.   .rate-setting { gap: 10px 12px; font-size: 16px; }
+140.   .rate-setting select { min-width: 68px; height: 32px; padding: 0 8px; }
+
+141.   #studyScreen.active { grid-template-rows: 25px minmax(0, 1fr) 60px; }
+142.   .progress { font-size: 11px; }
+143.   .important-indicator { font-size: 12px; }
+144.   .action-bar { height: 60px; min-height: 60px; gap: 5px; }
+145.   .icon-button { height: 60px; min-height: 60px; }
+
+146.   #topButton .home-icon { font-size: 30px; }
+147.   .icon, .important .icon, .correct .icon, .wrong .icon { font-size: 28px; }
+148. }
+149. 
+150. /* 横向きだけ左右の余白を3pxにする */
+
+151. @media (orientation: landscape) {
+152.   #studyScreen.active { --card-side-padding: 3px; }
+153. }
+154. 
+155. /* 出題モード：スマートフォンでも横一列 */
+
+156. .mode-buttons {
+157.   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+158.   gap: 5px; width: min(100%, 420px); margin: 6px auto 0;
+159. }
+160. .mode-buttons button { min-width: 0; min-height: 54px; padding: 3px 0; font-size: 16px; white-space: nowrap; }
+
+161. .mode-buttons button[aria-pressed=""true""] { background: #222; color: #fff; font-weight: 700; }
+162. #questionRateSelect:disabled { opacity: .45; }
+163. 
+164. /* トップ画面の各行を縮ませず、短い画面では必要時のみスクロール */
+165. #homeScreen > * { flex-shrink: 0; }
+
+166. 
+167. /* 問題番号ジャンプ */
+168. .study-font-controls #jumpButton { width: 48px; font-size: 12px; white-space: nowrap; }
+169. #jumpButton:disabled { opacity: .35; cursor: default; }
+170. #jumpNumber { display: block; width: 100%; margin: 10px 0; padding: 10px; font: inherit; font-size: 22px; border: 1.5px solid #222; border-radius: 8px; }
+
+171. #jumpError { color: #a00; margin: 4px 0; }
+172. #jumpDialog { max-height: 90dvh; overflow-y: auto; }
+173. 
+174. /* 問題番号専用テンキー */
+175. #jumpNumber { text-align: right; font-size: 28px; font-weight: 700; background: #fff; color: #111; }
+
+176. #jumpKeypad { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+177. #jumpKeypad button { min-height: 48px; padding: 4px; font-size: 24px; border-radius: 8px; touch-action: manipulation; }
+178. #jumpKeypad button[data-key=""clear""] { font-size: 15px; }
+179. #jumpDialog { padding: 14px; }
+180. #jumpDialog h2 { margin: 0 0 8px; font-size: 20px; }
+
+181. #jumpDialog > form > button { min-height: 42px; margin-top: 6px; }
+182. #jumpError:empty { display: none; }
+183. 
+184. /* 単語帳選択ボタンは初期化前も表示する */
+185. #bookButtons { display: grid; }
+
+186. #bookButtons > .book-button { display: flex; }
+187. 
+188. #stopQuestion { margin: 0 0 16px; font-size: 18px; }
+189. .stop-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+190. .stop-actions button { min-height: 44px; font-size: 16px; }
+","001. CSSの説明コメントを開始し、2026年11月3日の整理版で等幅フォントに対応していることを示す。
+002. 問題・解答の左右余白は縦向き6px、横向き3px、画面全体の左右余白は0px、行間は1.35という設計方針を記述する。
+003. 重複する旧ルールを削除した旨を記述し、*/でコメントを終了する。
+004. :root（HTML文書のルート要素）にCSS変数--font-sizeを定義し、本文の初期文字サイズを34pxに設定する。
+005. *で全要素を対象にし、box-sizingをborder-boxにして指定した幅や高さに内側余白と枠線を含める。
+
+006. html要素とbody要素に共通する画面全体のスタイルの定義を開始する。
+007. margin: 0でブラウザ標準の外側余白をなくす。
+008. 幅と高さを親要素の100%に設定し、overflow: hiddenで画面全体のはみ出しとスクロールを抑止する。
+009. 背景色を白（#fff）、文字色をほぼ黒（#111）に設定する。
+010. Appleのシステムフォント、ヒラギノ、游ゴシックなどを順番に候補とし、利用可能なフォントで表示する。
+
+011. SafariなどのWebKit系ブラウザの自動文字サイズ調整を100%に指定し、意図しない文字の拡大を抑える。
+012. 6行目のhtml、bodyのスタイル定義を終了する。
+013. すべてのbutton要素に共通するスタイルの定義を開始する。
+014. フォントと文字色を親要素から継承し、ボタンの背景を白にする。
+015. ボタンに1.5pxの濃い灰色の実線枠を付け、角を半径12pxで丸める。
+
+016. マウスカーソルを指の形にし、WebKit系ブラウザでタップ時の標準ハイライトを透明にする。
+017. 13行目のbuttonのスタイル定義を終了する。
+018. ボタンを押している間（:active）、縦横を98.5%に縮小して押した感触を視覚的に表現する。
+019. idがappの要素を親要素いっぱいの幅と高さにする。
+020. classがscreenの画面をdisplay: noneで非表示にする。
+
+021. screenとactiveの両クラスを持つ画面だけをFlexboxで表示する（学習画面は後の指定でGridになる）。
+022. 空白行。
+023. トップ画面に関するCSSの開始を示すコメント。
+024. idがhomeScreenでactiveクラスを持つ、表示中のトップ画面のスタイル定義を開始する。
+025. 幅を画面幅と680pxの小さい方、高さを100%とし、左右の外側余白をautoにして中央に配置する。
+
+026. iPhoneのノッチなどを避ける上部セーフエリアに加えて16pxの余白を設けることを説明するコメント。
+027. 内側余白を上22px、左右10px、下6pxとする。次行の指定に対応しない環境向けの予備設定でもある。
+028. 上余白をセーフエリアと6pxの大きい方に16pxを加えた値、左右を10px、下をセーフエリアと6pxの大きい方にする。
+029. Flexboxの子要素を縦方向に並べ、縦に収まらない場合だけスクロール可能にし、対応するWebKitで慣性スクロールを指定する。
+030. 24行目のトップ画面のスタイル定義を終了する。
+
+031. 単語帳選択ボタンをまとめるbook-buttonsクラスのスタイル定義を開始する。
+032. Gridでボタンを配置し、間隔を5px、幅を最大420pxに制限し、左右中央に配置する。
+033. 31行目のbook-buttonsのスタイル定義を終了する。
+034. 単語帳選択ボタンの文字と件数を縦横中央に横並びにし、間隔12px、最低高さ57px、内側余白上下3px左右8px、文字18px太字、角丸8pxとする。
+035. 単語帳選択ボタン内のsmall要素（問題件数表示）のスタイル定義を開始する。
+
+036. 件数をインライン表示し、外側余白0、文字14px、通常の太さ400とし、途中で改行しないようにする。
+037. 35行目のsmall要素のスタイル定義を終了する。
+038. 出題率の設定欄を囲むrate-settingクラスのスタイル定義を開始する。
+039. Flexboxで設定項目を並べ、幅が足りなければ折り返し、縦横とも中央に配置する。
+040. 項目間隔を縦12px横18px、幅を最大420px、外側余白を上6px下0左右auto、文字サイズを18pxにする。
+
+041. 38行目のrate-settingのスタイル定義を終了する。
+042. 個々の設定項目をFlexboxで横に並べ、縦方向中央にそろえ、ラベルと入力欄などの間隔を8pxとする。
+043. setting-item内のlabelの文字列を途中で折り返さないようにする。
+044. 出題率設定欄のselect要素（選択リスト）のスタイル定義を開始する。
+045. 選択リストの最低幅を82px、高さを32px、内側余白を上下0左右12pxに設定する。
+
+046. 選択リストに1.5pxの濃い灰色の実線枠を付け、角を10pxで丸める。
+047. 選択リストの背景を白、文字をほぼ黒にし、親のフォントを継承して文字を中央揃えにする。
+048. 44行目のselectのスタイル定義を終了する。
+049. データ取込や画面更新などのボタンをまとめるhome-toolsのスタイル定義を開始する。
+050. Gridを1列（1fr）に設定してボタンを縦に並べ、間隔を5pxにする。
+
+051. ボタン群の幅を最大420pxとし、上に6pxの余白を設けて左右中央に配置する。
+052. 49行目のhome-toolsのスタイル定義を終了する。
+053. home-tools内のボタンの最低高さを54px、内側余白を上下3px左右8px、文字を16px、角丸を8pxにする。
+054. secondaryクラスを付けた補助的なボタンなどの背景色を薄い灰色（#f5f5f5）にする。
+055. danger-outlineクラスを付けた要素の枠線を破線にする。
+
+056. メッセージ欄の最低高さを0、上余白を5px、文字を中央揃え、文字サイズを14pxにする。
+057. idがcsvExportButtonのCSV出力ボタンのスタイル定義を開始する。
+058. CSV出力ボタンをブロック表示し、最大幅420px、上余白5px、左右中央、最低高さ54px、内側余白上下3px左右8px、文字16px、角丸8pxとする。
+059. 57行目のCSV出力ボタンのスタイル定義を終了する。
+060. 空白行。
+
+061. 学習画面が上部の状態表示、中央の問題本文、下部の6ボタンで構成されることを示すコメント。
+062. idがstudyScreenでactiveクラスを持つ、表示中の学習画面のスタイル定義を開始する。
+063. position: fixedとinset: 0で画面の四辺に固定し、display: gridで内部をグリッド配置する。
+064. 幅を100%、高さを動的ビューポートの100%（100dvh）とし、はみ出しを隠して背景を白にする。
+065. 学習画面全体の内側余白を0にする。
+
+066. 本文左右の内側余白に使うCSS変数--card-side-paddingを6pxに設定する。
+067. グリッドを上段25px、中央は残りの高さ（最低0）、下段63pxの3行に分割する。
+068. 62行目の学習画面のスタイル定義を終了する。
+069. 学習画面上部のstudy-headerクラスのスタイル定義を開始する。
+070. ヘッダーをグリッドの1行目に配置し、幅を最大680px、高さと最低高さを25pxに設定する。
+
+071. ヘッダーを左右中央に配置し、内部の要素をFlexboxで横並びにして縦方向中央にそろえる。
+072. 両端に要素を配置し、間隔を8px、背景を白、重なり順を20に設定する。
+073. 69行目のstudy-headerのスタイル定義を終了する。
+074. 状態表示欄が必要に応じて縮めるよう最低幅0とし、Flexboxで縦中央に並べ、間隔5px、左内側余白16pxを設ける。
+075. 問題番号や進捗を表示するprogressクラスのスタイル定義を開始する。
+
+076. 最低幅と外側余白を0にし、文字サイズを12px、行の高さを25pxに設定する。
+077. 進捗文字列を折り返さず、幅からはみ出した部分を隠して末尾を省略記号で表示する。
+078. 75行目のprogressのスタイル定義を終了する。
+079. 重要問題マークを伸縮させず本来の大きさで配置し、文字サイズを13px、行の高さを文字サイズと同じにする。
+080. hidden属性のある重要問題マークをdisplay: noneで非表示にし、!importantで通常の指定より優先する。
+
+081. 問題番号指定と文字サイズ変更のボタン群のスタイル定義を開始する。
+082. ボタン群の伸縮を禁止し、内部をFlexboxで横並び・縦中央に配置してボタン間隔を4pxにする。
+083. 81行目のボタン群のスタイル定義を終了する。
+084. study-font-controls内の各ボタンのスタイル定義を開始する。
+085. ボタンの幅を27px、高さを23px、内側余白を0に設定する。
+
+086. 文字サイズを15px、行の高さを文字サイズと同じにし、角を5pxで丸める。
+087. 84行目の各ボタンのスタイル定義を終了する。
+088. 空白行。
+089. 本文の左右余白をCSS変数で管理し、縦向き6px、横向き3pxにすることを示すコメント。
+090. studyScreen内のcardクラス（問題・解答を表示する領域）のスタイル定義を開始する。
+
+091. カードをグリッドの2行目に配置し、幅を最大680px、最低高さを0にして中央領域内で縮められるようにする。
+092. カードを左右中央に配置し、内側余白を上下8px、左右を66行目のCSS変数の値（通常6px）にする。
+093. 既存の枠線をなくして上辺だけに1.5pxの濃い灰色の実線を付け、角丸を0にする。
+094. 本文の縦スクロールを許可し、横のはみ出しを隠し、対応するWebKitで慣性スクロールを指定する。
+095. ブラウザ標準のタッチ操作を縦方向のパンに限定し、子要素の配置基準を作り、自動スクロール位置補正と滑らかなスクロールを無効にする。
+
+096. Flexboxで内部の要素を縦に並べ、上から配置し、横方向にいっぱいまで伸ばす。
+097. 文字選択を許可し、WebKit系ブラウザにも同じ設定を行い、背景を白にする。
+098. 90行目のcardのスタイル定義を終了する。
+099. 問題・解答の文字そのものを表示するcard-textクラスのスタイル定義を開始する。
+100. 本文の幅を100%、外側余白を0にし、横方向に伸ばし、Flexboxによる縮小を禁止する。
+
+101. 文字サイズを4行目のCSS変数--font-size（初期値34px）から取得し、文字の太さを600（やや太字）にする。
+102. 等幅フォントを優先し、SF Mono、Menlo、Consolasなど利用可能なフォントを順番に使用する。
+103. 行の高さを文字サイズの1.35倍とし、元の改行や空白を保持しつつ折り返し、長い単語も必要なら途中で折り返す。
+104. 問題・解答の文字を左揃えにする。
+105. 本文の文字選択を許可し、WebKit系ブラウザにも同じ設定を行う。
+
+106. iPhoneのSafariなどで長押し時の標準コールアウト（コピーなどのメニュー）を許可する。
+107. 99行目のcard-textのスタイル定義を終了する。
+108. hintクラスを持つヒント表示を非表示にする。
+109. 学習画面下部の操作ボタンをまとめるaction-barのスタイル定義を開始する。
+110. 操作ボタン群をグリッドの3行目に配置し、幅を最大680px、高さと最低高さを63pxにする。
+
+111. 操作ボタン群を左右中央に配置し、内側余白を0にしてグリッド領域の末尾にそろえる。
+112. Gridを均等な6列に分割し、各列の最低幅を0として、ボタン間隔を8pxにする。
+113. 背景を白にして重なり順を20に設定する。
+114. 109行目のaction-barのスタイル定義を終了する。
+115. 各アイコンボタンの最低幅を0、高さと最低高さを63px、内側余白を2pxに設定する。
+
+116. iconクラスを持つアイコンをブロック表示し、文字サイズを30px、行の高さを文字サイズと同じにする。
+117. ホームに戻るtopButton内のhome-iconだけを32pxに拡大する。
+118. 重要・正解・不正解の各ボタン内のアイコンの文字サイズを30pxに統一する。
+119. 重要ボタンにactiveクラスが付いているとき、枠線を3pxに太くして背景を薄紫色にする。
+120. 空白行。
+
+121. ダイアログ（確認画面や設定画面など）のCSSが始まることを示すコメント。
+122. すべてのdialog要素の共通スタイル定義を開始する。
+123. ダイアログの幅を親の幅から28pxを引いた値と430pxの小さい方に設定する。
+124. ダイアログに1.5pxの濃い灰色の実線枠、角丸14px、内側余白22pxを設定する。
+125. 122行目のdialogのスタイル定義を終了する。
+
+126. モーダルダイアログの背後（::backdrop）を不透明度25%の黒で覆い、背後の画面を暗くする。
+127. ダイアログ内のh2見出しの上側の外側余白を0にする。
+128. ダイアログ内のp要素（説明文）の行の高さを文字サイズの1.55倍、文字サイズを14pxにする。
+129. ダイアログ内の選択ボタン群をGridで配置し、間隔を10px、外側余白を上下16px左右0にする。
+130. dialog-buttons内のボタンと、dialog直下のform直下のボタンを対象にするスタイル定義を開始する。
+
+131. 対象ボタンの幅を100%、最低高さを50px、上側の外側余白を8pxにする。
+132. 130行目のボタンのスタイル定義を終了する。
+133. dangerクラスを持つ要素の枠線の太さを2pxに設定する。
+134. CSV出力ダイアログの最大高さを動的画面高さの90%に制限し、必要に応じて縦スクロール可能にする。
+135. CSV出力ダイアログ直下のdiv直下にあるボタンの幅を100%、最低高さを50pxにする。
+
+136. CSV出力メッセージの文字を14pxにし、元の空白と改行を保持しながら折り返す。
+137. 空白行。
+138. 画面のビューポート幅が420px以下の場合にだけ適用するメディアクエリを開始する。
+139. 狭い画面では出題率設定欄の項目間隔を縦10px横12pxに縮め、文字サイズを16pxにする。
+140. 出題率の選択リストの最低幅を68px、高さを32px、内側余白を上下0左右8pxにする。
+
+141. 狭い画面では学習画面の上段を25px、中央を残りの高さ、下段を60pxに変更する。
+142. 進捗表示の文字サイズを11pxに縮小する。
+143. 重要問題マークの文字サイズを12pxに縮小する。
+144. 下部操作ボタン群の高さと最低高さを60px、ボタン間隔を5pxに縮小する。
+145. 各アイコンボタンの高さと最低高さを60pxに変更する。
+
+146. ホームアイコンの文字サイズを30pxに縮小する。
+147. 通常のアイコンおよび重要・正解・不正解アイコンの文字サイズを28pxに縮小する（より詳細度の高い指定が優先する場合がある）。
+148. 138行目の幅420px以下に適用するメディアクエリを終了する。
+149. 空白行。
+150. 画面を横向きにした場合だけ本文の左右余白を3pxに変更することを説明するコメント。
+
+151. ビューポートが横向き（幅が高さより大きい場合）だけ適用するメディアクエリを開始する。
+152. 学習画面のCSS変数--card-side-paddingを3pxに上書きし、92行目で使用する本文の左右余白を狭くする。
+153. 151行目の横向き用メディアクエリを終了する。
+154. 空白行。
+155. 昇順・降順・ランダムの出題モードボタンをスマートフォンでも横一列にすることを説明するコメント。
+
+156. 出題モードのボタン群をまとめるmode-buttonsのスタイル定義を開始する。
+157. Gridを均等な3列に分割し、各列の最低幅を0にして3つのボタンを横一列に配置する。
+158. ボタン間隔を5px、ボタン群の幅を最大420pxに設定し、上余白6px、左右中央に配置する。
+159. 156行目のmode-buttonsのスタイル定義を終了する。
+160. 出題モードボタンの最低幅0、最低高さ54px、内側余白上下3px左右0、文字サイズ16pxとし、文字を折り返さない。
+
+161. aria-pressed属性がtrueの選択中のモードボタンを濃い灰色の背景、白文字、太字700で表示する。
+162. 出題率の選択リストが無効状態（:disabled）の場合に不透明度を45%にして薄く表示する。
+163. 空白行。
+164. トップ画面の各項目を縮めず、画面が短い場合にはスクロールで対応する設計を説明するコメント。
+165. homeScreenのすべての直下の子要素を対象に、flex-shrink: 0でFlexboxによる縦方向の縮小を禁止する。
+
+166. 空白行。
+167. 問題番号を指定して移動する機能のCSSが始まることを示すコメント。
+168. 文字サイズ変更ボタン群の中の番号指定ボタンだけを幅48px、文字12pxとし、折り返しを禁止する。
+169. 番号指定ボタンが無効な場合に不透明度を35%に下げ、マウスカーソルを標準の形にする。
+170. 問題番号入力欄をブロック表示し、幅100%、外側余白上下10px、内側余白10px、親のフォント、文字22px、1.5px実線枠、角丸8pxにする。
+
+171. 問題番号入力時のエラーメッセージを濃い赤色（#a00）にし、外側余白を上下4px左右0にする。
+172. 番号指定ダイアログの最大高さを動的画面高さの90%とし、必要に応じて縦スクロール可能にする。
+173. 空白行。
+174. 問題番号入力専用の画面内テンキーに関するCSSの開始を示すコメント。
+175. 問題番号入力欄を右揃え、文字28pxの太字700、背景白、文字ほぼ黒にし、170行目の文字サイズ22pxを上書きする。
+
+176. テンキーをGridで均等な3列に分割し、各列の最低幅を0、キー間隔を6pxにする。
+177. テンキーの各ボタンを最低高さ48px、内側余白4px、文字24px、角丸8pxにし、touch-action: manipulationでダブルタップ拡大などを抑える。
+178. data-key属性がclearのクリアボタンだけ文字サイズを15pxに縮小する。
+179. 番号指定ダイアログの内側余白を14pxにし、124行目の共通設定22pxを上書きする。
+180. 番号指定ダイアログのh2見出しの外側余白を上・左右0、下8pxとし、文字サイズを20pxにする。
+
+181. 番号指定ダイアログ直下のform直下のボタンの最低高さを42px、上余白を6pxにし、131行目の共通設定を上書きする。
+182. エラーメッセージ要素が空（:empty）の場合はdisplay: noneで非表示にして余分な表示領域をなくす。
+183. 空白行。
+184. JavaScriptによる初期化が完了する前にも単語帳選択ボタンを表示するための設定であることを説明するコメント。
+185. idがbookButtonsの単語帳選択ボタン群をGridとして表示する。
+
+186. bookButtons直下のbook-buttonクラスを持つ各ボタンをFlexboxとして表示する。
+187. 空白行。
+188. 出題停止の確認文の外側余白を上・左右0、下16pxとし、文字サイズを18pxに設定する。
+189. 出題停止確認のボタン群を均等な2列のGridで配置し、キャンセルとOKを横並びにして間隔を8pxにする。
+190. 出題停止確認の各ボタンの最低高さを44px、文字サイズを16pxに設定する。
+",0,0,0
 TLSのSNIとHTTPのHostヘッダーに異なるドメイン名を指定して、通信先を偽装する手法です。,それは「ドメインフロンティング（Domain Fronting）」です。,3,2,0
 「ネットワークの管理テーブル」「転送・経路制御テーブル」3種,"1. PC：ARPテーブル
 IPアドレスとMACアドレスの対応を記録する。
