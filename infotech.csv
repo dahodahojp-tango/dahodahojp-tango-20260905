@@ -4866,6 +4866,376 @@ SP＝K社のVPNサービス
 12．記述問題では、誰が調査し、誰に報告し、誰が対応するのかまで書く。
 R07秋_午後問3_問題と解答.txt
 ",0,0,0
+Linuxのパーミッションは、左から次の順番です。,"Linuxのパーミッションは、左から次の順番です。
+
+100の位：所有者（User）
+10の位：所有グループ（Group）
+1の位：その他のユーザー（Others）
+
+【権限の数値】
+4：読取り（r）
+2：書込み（w）
+1：実行（x）
+
+【例】755の場合
+対象	数値	権限
+所有者	7	rwx
+グループ	5	r-x
+その他	5	r-x
+【組合せ一覧】
+7＝rwx
+6＝rw-
+5＝r-x
+4＝r--
+3＝-wx
+2＝-w-
+1＝--x
+0＝---
+
+左から「自分・仲間・その他」と覚えると簡単です。",0,0,0
+byte[] hashByte = mdObj.digest(this.password.getBytes());,"【分解すると】
+
+① this.password
+パスワードの文字列（String型）。
+
+② this.password.getBytes()
+文字列をバイト配列（byte[]型）に変換する。
+
+③ mdObj.digest(...)
+バイト配列をSHA-1でハッシュ化する。
+
+④ byte[] hashByte
+ハッシュ化した結果をhashByteという名前のバイト配列に格納する。
+
+【処理の流れ】",0,0,0
+Javaのクラスは,"うん、スマホで見れるように縦に並べて
+【JavaとVBAの対応関係】
+
+Java：class
+VBA：クラスモジュール
+
+Java：メソッド
+VBA：プロシージャ
+
+Java：public void
+VBA：Public Sub
+
+Java：public int
+VBA：Public Function ～ As Integer
+
+Java：this
+VBA：Me
+
+Java：new
+VBA：New
+
+Java：private
+VBA：Private
+
+Java：String
+VBA：String
+
+Java：byte[]
+VBA：Byte()
+
+Java：boolean
+VBA：Boolean
+
+Java：null
+VBA：Nothing（オブジェクトの場合）
+
+Java：return
+VBA：関数名への戻り値の代入
+
+Java：}
+VBA：End Sub、End Functionなど",0,0,0
+このオブジェクトIDであるというのはどういう意味なの？,"このオブジェクトIDであるというのはどういう意味なの？
+
+オブジェクトID（OID）とは、データを一意に識別するために付けられた管理番号のことです。
+
+Accessでいうオートナンバー型の主キーと同じような役割です。
+
+オブジェクトIDは自動生成することも、人間が指定することもできます。
+今回の問題では、生成方法までは書かれていません。",0,0,0
+"public class UserData {
+    private MessageDigest mdObj;
+    public void test() {
+        mdObj = MessageDigest.getInstance(""SHA-1"");
+    }
+}","MessageDigest mdObj = MessageDigest.getInstance(""SHA-1"");
+
+はい。Javaでは、変数の宣言と初期値の代入を一行で書くのが一般的です。これを「宣言と同時に初期化する」といいます。
+
+int age = 30;
+String name = ""田中"";
+boolean flag = true;
+
+Javaでは、変数を使用する直前に宣言し、その場で初期化する書き方がよく使われます。
+もちろん、後で値が決まる場合は、宣言と代入を分けても構いません。",0,0,0
+"String.format(""%x"", new BigInteger(1, hashByte))","JavaのBigIntegerは、桁数が固定されていない巨大な整数を扱うクラスです。メモリなどの制限の範囲で、数千桁、数万桁の整数も扱えます。
+
+【データ型の比較】
+型	最大桁数（10進数）
+VBAのInteger	5桁
+VBAのLong	10桁
+Javaのint	10桁
+Javaのlong	19桁
+JavaのBigInteger	可変長
+
+【今回のプログラム】
+
+String.format(""%x"", new BigInteger(1, hashByte))
+
+今回はSHA-1なので、
+
+・160ビット
+・20バイト
+・10進数で最大49桁
+・16進数で最大40桁
+
+となります。
+
+new BigInteger(1, hashByte)
+バイト配列を符号なしの整数として解釈する。
+
+String.format(""%x"", ...)
+その整数を16進数の文字列に変換する。
+
+つまり、今回は160ビットという巨大な整数を扱うためにBigIntegerを使用しています。
+
+なお、%x では先頭のゼロが省略されます。必ず40桁にするには %040x と指定します。
+",0,0,0
+"catch (NoSuchAlgorithmException e) {
+    log.debug(""error:"" + e);
+}","exception Eっていうのは何だ？
+
+はい。VBAの On Error GoTo に相当する例外処理です。
+
+catch (NoSuchAlgorithmException e) {
+    log.debug(""error:"" + e);
+}
+
+【分解すると】
+
+catch
+エラー（例外）が発生したときに処理する。
+
+NoSuchAlgorithmException
+指定したアルゴリズムが利用できない場合に発生する例外の型。
+
+e
+発生した例外の情報を格納する変数名。VBAの Err オブジェクトに近いものです。
+
+【VBA風に書くと】
+
+On Error GoTo ErrorHandler
+
+' ハッシュ計算処理
+
+Exit Sub
+
+ErrorHandler:
+    Debug.Print ""error:"" & Err.Description
+
+【今回の場合】
+
+5行目の
+
+MessageDigest.getInstance(""SHA-1"")
+
+でSHA-1が利用できなかった場合に、8行目のcatchに移り、9行目でエラー情報をログに出力します。
+
+なお、e は任意の変数名なので、
+
+catch (NoSuchAlgorithmException error)
+
+と書いても構いません。
+",0,0,0
+public void,"が発生したことか
+
+public void は、VBAでいう Public Sub に相当します。
+
+イベントが発生したという意味ではありません。
+
+【Java】
+
+public void addUser(Connection conn) {
+    // ユーザー登録処理
+}
+
+【VBA風に書くと】
+
+Public Sub addUser(conn As Connection)
+    ' ユーザー登録処理
+End Sub
+
+【分解すると】
+
+public
+外部から呼び出せる。
+
+void
+戻り値がない。VBAのSubに相当する。
+
+addUser
+メソッド名（プロシージャ名）。
+
+Connection conn
+引数の型と変数名。
+
+【いつ実行されるのか】
+
+別の場所から次のように呼び出されたときです。
+
+Java
+
+user.addUser(conn);
+
+VBA
+
+Call user.addUser(conn)
+
+例えば、登録ボタンをクリックしたときに、このメソッドを呼び出すことはできます。
+
+つまり、public void は処理の定義の始まりであり、イベントの発生を意味するものではありません。
+",0,0,0
+ユーザークラスのプログラム仕様（抜粋）と書いてあるから、ユーザーデータクラスだということがわかって、かつその一行目は public UserDataだから、あの、ここから始まるよということがわかるということか。,"はい、その理解で正しいです。
+
+① 図3の表題に「UserDataクラスのソースコード」と書いてある。
+② 1行目が public UserData(...) で、クラス名と一致する。
+③ void などの戻り値の型がない。
+
+この三つから、1行目がコンストラクタだと判断できます。
+つまり、UserDataオブジェクトを生成したとき、ここから初期化処理が始まると分かります。
+ただし、プログラム全体の開始位置とは限りません。
+",0,0,0
+コンストラクタ,"Javaでは、次の三つを区別します。
+
+① 戻り値がある
+public int test()
+整数を返す。
+
+② 戻り値がない
+public void test()
+何も返さないことを void で明示する。
+
+③ コンストラクタ
+public UserData()
+int も String も void も書かない。
+
+つまり、コンストラクタには、戻り値の指定そのものがありません。
+
+【覚え方】
+・int → 整数を返す
+・String → 文字列を返す
+・void → 何も返さない
+・指定なし＋クラス名と同じ → コンストラクタ",0,0,0
+"psObj = conn.prepareStatement(sql);
+psObj.setString(1, this.userOid);
+psObj.setString(2, this.userId);
+psObj.setString(3, this.password);","このオブジェクトセッティング括弧の次の1、2、3の番号、これは何だ？
+この1、2、3は、SQL文中の「?」に値を設定する順番です。これをプレースホルダ番号といいます。
+
+例えば、SQL文が次のようになっているとします。
+
+INSERT INTO USER_MASTER
+(USER_OID, USER_ID, PASSWORD)
+VALUES (?, ?, ?)
+
+それぞれの「?」に値を設定します。
+
+psObj.setString(1, this.userOid);
+
+1番目の「?」にユーザーOIDを設定。
+
+psObj.setString(2, this.userId);
+
+2番目の「?」にユーザーIDを設定。
+
+psObj.setString(3, this.password);
+
+3番目の「?」にパスワードのハッシュ値を設定。
+
+【重要】
+・番号は1から始まる。
+・setStringは文字列を設定するメソッド。
+・setIntなら整数を設定する。
+・この仕組みはSQLインジェクション対策として有効。
+
+Accessのパラメータクエリと同じような考え方です。
+",0,0,0
+JavaのtoString(),"VBAのCSTRみたいなイメージか。
+
+はい、VBAの CStr() に近いイメージです。
+
+【VBA】
+
+s = CStr(123)
+
+【Java】
+
+String s = Integer.toString(123);
+
+どちらも数値を文字列「123」に変換します。
+
+ただし、今回の this.toString() は、オブジェクト自身を文字列に変換するメソッドであり、プログラマーが変換内容を自由に定義できます。",0,0,0
+javaのエラー,"判定：△ 惜しい
+あなたの解答：エラー
+模範解答：例外
+
+【理由】
+図3の5行目
+MessageDigest mdObj = MessageDigest.getInstance(""SHA-1"");
+実行環境の変更によってSHA-1が利用できなくなると、5行目で例外が発生する。
+
+すると、6、7行目のハッシュ化処理が実行されず、8行目のcatchに移る。
+catch (NoSuchAlgorithmException e) {
+    log.debug(""error:"" + e);
+}
+しかし、例外をログに記録するだけで処理を中断していない。
+
+その結果、20行目で平文のパスワードが設定され、25、26行目でデータベースに保存されてしまう。
+
+【要点】
+5行目＝例外が発生する場所
+20行目＝平文のパスワードが設定される場所
+
+また、JavaではError（エラー）とException（例外）は異なる概念なので、試験では「例外」と答えるのが確実です。",0,0,0
+なんかその、エラーじゃなくて例外が発生するのは必ずしもそこだけとは限らんような気がするんだけど。 VBAのエラー、このJavaの例外なんてどこで発生するかわからんじゃないか,"おっしゃるとおりです。Javaの例外は5行目以外でも発生する可能性があります。
+
+例えば、
+
+・5行目：指定した暗号アルゴリズムが利用できない。
+・6行目：passwordがnullになっている。
+・17行目：SQL文の準備に失敗する。
+・20行目：パラメータの設定に失敗する。
+・25行目：SQLの実行に失敗する。
+
+では、なぜ正解が5行目なのか。
+
+【決め手は8行目のcatchです】
+
+catch (NoSuchAlgorithmException e)
+
+これは「指定したアルゴリズムが利用できない例外だけを捕捉する」という意味です。← ★★★
+
+VBAの On Error GoTo よりも、捕捉するエラーの種類が限定されています。
+
+今回の問題文には、例外が発生しても25、26行目で平文のパスワードが保存されるという条件があります。
+
+この条件を満たすには、
+
+1．ハッシュ化する前に例外が発生する。← ★★★
+2．catchで例外を捕捉する。
+3．処理を中断せず、その後の登録処理に進む。
+
+この三つが必要です。
+
+6行目でNullPointerExceptionが発生しても、今回のcatchでは捕捉できないので、通常はそこで処理が中断します。
+
+したがって、5行目が正解になります。
+",0,0,0
+本日ここまで,本日ここまで,0,0,0
 "【TLSによるHTTPS通信の確立手順】
 1. HTTPS通信を開始する際、最初に●コネクションを確立する。
 2. TCPコネクションを確立するために行われる処理を●という。
